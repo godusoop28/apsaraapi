@@ -190,6 +190,44 @@ def employment(r, states, activity_col):
     }
 
 
+def fix_placeholder_annuity(credit, rows):
+    """
+    En Access, las cuotas futuras de créditos de pago fijo (p. ej. arrendamientos) guardan como
+    importe de CAPITAL el monto total del crédito hasta que se pagan; Access las recalcula al cobrar.
+    Se reconstruyen con la misma regla que muestran las cuotas ya pagadas:
+      pago fijo = capital + interés neto x (1 + IVA);  interés neto = saldo x tasa / (1 + IVA).
+    """
+    P = credit["principalCents"]
+    cap = sorted([r for r in rows if r["kind"] == "capital"], key=lambda r: (r["dueDate"], r["n"]))
+    if len(cap) < 3 or credit.get("closedStatus"):
+        return 0
+    bad = [r for r in cap if r["originalCents"] >= P * 0.9 and r["paidCents"] == 0]
+    if not bad:
+        return 0
+    good = [r for r in cap if r not in bad]
+    ints = {r["dueDate"]: r for r in rows if r["kind"] == "interes"}
+    first = good[0] if good else None
+    i1 = ints.get(first["dueDate"]) if first else None
+    if not first or not i1 or not i1.get("vatCents"):
+        return 0
+    iva = i1["vatCents"] / i1["originalCents"]
+    payment = first["originalCents"] + i1["originalCents"] * (1 + iva)
+    rate_gross = (i1["originalCents"] * (1 + iva)) / max(1, P)  # tasa con IVA sobre el saldo inicial
+    balance = P - sum(r["originalCents"] for r in good)
+    for k, r in enumerate(bad):
+        it = ints.get(r["dueDate"])
+        gross_int = balance * rate_gross
+        net_int = gross_int / (1 + iva)
+        capital = balance if k == len(bad) - 1 else max(0, payment - gross_int)
+        r["originalCents"] = int(round(capital))
+        r["concept"] = r["concept"] + " (recalculada)"
+        if it and it["paidCents"] == 0:
+            it["originalCents"] = int(round(net_int))
+            it["vatCents"] = int(round(net_int * iva))
+        balance -= capital
+    return len(bad)
+
+
 def migrate_company(cid, path):
     p = "ap" if cid == "apsara" else "as"
     P = "AP" if cid == "apsara" else "AS"
@@ -419,6 +457,14 @@ def migrate_company(cid, path):
                             "serial": s(r.get(f"Serie{k}")), "engine": s(r.get(f"Motor{k}")), "plates": s(r.get(f"Placas{k}")), "invoice": s(r.get(f"Factura{k}"))},
                 "notes": "",
             })
+
+    by_credit = defaultdict(list)
+    for i in installments:
+        by_credit[i["creditId"]].append(i)
+    for c in credits:
+        n = fix_placeholder_annuity(c, by_credit[c["id"]])
+        if n:
+            print(f"  {c['key']}: {n} cuotas de capital pendientes reconstruidas (pago fijo)")
 
     credit_ids = {c["id"] for c in credits}
     credit_status = {c["id"]: c["legacyStatus"] for c in credits}
