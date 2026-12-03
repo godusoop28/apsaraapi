@@ -1,0 +1,19 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+# Datos reales: nunca al repositorio
+*.mdb
+*.accdb
+*.ldb
+*.laccdb
+*.json.gz
+private/
+data/
+migracion*.json
+*.dump
+*.sql.gz
+*.csv
+*.xlsx
+credenciales*

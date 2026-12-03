@@ -1,0 +1,127 @@
+/**
+ * Configuración base de la plataforma: empresas, roles, permisos y metadatos de catálogos.
+ * Los datos operativos (clientes, créditos, cobros, inversiones…) viven en la base de datos
+ * y se obtienen de la API.
+ */
+import type { CatalogItem, CatalogName, CompanyProfile, PermissionAction, PermissionMatrix, Role } from "./types";
+
+/** Inicio del historial de caja mostrado por omisión. */
+export const CASH_HISTORY_START = "2020-01-01";
+
+export const COMPANIES: CompanyProfile[] = [
+  {
+    id: "apsara",
+    name: "APSARA",
+    shortName: "APSARA",
+    folioPrefix: "AP",
+    cashEnabled: true,
+    taxFieldsEnabled: true,
+    withholdingFieldsEnabled: true,
+    demoVatPct: 16,
+    demoWithholdingPct: 20,
+    defaultPaymentMethod: "transferencia",
+    configurationStatus: "pending-validation",
+    notes: "Según la base Access: IVA 16 % sobre intereses y rendimientos; retención 20 % en rendimientos de inversión.",
+  },
+  {
+    id: "ashir",
+    name: "ASHIR",
+    shortName: "ASHIR",
+    folioPrefix: "AS",
+    cashEnabled: false,
+    taxFieldsEnabled: false,
+    withholdingFieldsEnabled: false,
+    demoVatPct: null,
+    demoWithholdingPct: null,
+    defaultPaymentMethod: "efectivo",
+    configurationStatus: "pending-validation",
+    notes: "Según la base Access: cobros en efectivo, sin IVA ni retención capturados.",
+  },
+];
+
+export const ROLES: Role[] = ["Administrador", "Dirección", "Operación de créditos", "Cobranza", "Inversiones", "Tesorería", "Consulta"];
+export const PERMISSION_MODULES = ["Panel ejecutivo", "Clientes", "Créditos", "Garantías", "Cobranza", "Inversiones", "Tesorería", "Caja", "Documentos", "Reportes", "Catálogos", "Usuarios y permisos", "Migración"];
+export const PERMISSION_ACTIONS: { key: PermissionAction; label: string }[] = [
+  { key: "consultar", label: "Consultar" },
+  { key: "crear", label: "Crear" },
+  { key: "editar", label: "Editar" },
+  { key: "registrar", label: "Registrar movimientos" },
+  { key: "autorizar", label: "Autorizar" },
+  { key: "cancelar", label: "Cancelar" },
+  { key: "imprimir", label: "Imprimir" },
+  { key: "exportar", label: "Exportar" },
+  { key: "administrar", label: "Administrar" },
+];
+export const SENSITIVE_MODULES = ["Cobranza", "Inversiones", "Tesorería", "Caja"];
+
+const ROLE_SCOPE: Record<Role, { full: string[]; read: string[]; register?: boolean; authorize?: boolean }> = {
+  Administrador: { full: PERMISSION_MODULES, read: [], register: true, authorize: true },
+  Dirección: { full: [], read: PERMISSION_MODULES.filter((x) => x !== "Usuarios y permisos"), authorize: true },
+  "Operación de créditos": { full: ["Clientes", "Créditos", "Garantías", "Documentos"], read: ["Panel ejecutivo", "Cobranza", "Reportes"] },
+  Cobranza: { full: ["Cobranza"], read: ["Panel ejecutivo", "Clientes", "Créditos", "Garantías", "Documentos", "Reportes"], register: true },
+  Inversiones: { full: ["Inversiones"], read: ["Panel ejecutivo", "Documentos", "Reportes", "Tesorería"], register: true },
+  Tesorería: { full: ["Tesorería", "Caja"], read: ["Panel ejecutivo", "Cobranza", "Inversiones", "Documentos", "Reportes"], register: true },
+  Consulta: { full: [], read: ["Panel ejecutivo", "Clientes", "Créditos", "Garantías", "Cobranza", "Inversiones", "Reportes"] },
+};
+
+export function buildPermissions(): PermissionMatrix {
+  const mtx = {} as PermissionMatrix;
+  for (const role of ROLES) {
+    mtx[role] = {};
+    const sc = ROLE_SCOPE[role];
+    for (const mod of PERMISSION_MODULES) {
+      const full = sc.full.includes(mod);
+      const read = full || sc.read.includes(mod);
+      const p = {} as Record<PermissionAction, boolean>;
+      for (const { key } of PERMISSION_ACTIONS) {
+        if (key === "consultar") p[key] = read;
+        else if (key === "imprimir" || key === "exportar") p[key] = read && role !== "Consulta" ? true : key === "imprimir" && read;
+        else if (key === "administrar") p[key] = role === "Administrador";
+        else if (key === "autorizar") p[key] = (full || read) && !!sc.authorize;
+        else if (key === "registrar") p[key] = full && !!sc.register;
+        else if (key === "cancelar") p[key] = role === "Administrador" && SENSITIVE_MODULES.includes(mod);
+        else p[key] = full;
+      }
+      mtx[role][mod] = p;
+    }
+  }
+  return mtx;
+}
+
+export const ROLES_LIST = ROLES;
+
+export const CATALOG_META: Record<CatalogName, { label: string; description: string; scopeNote?: string }> = {
+  empresas: { label: "Empresas", description: "Perfiles de operación por empresa." },
+  "tipos-credito": { label: "Tipos de crédito", description: "Clasificación comercial del crédito." },
+  "planes-credito": { label: "Planes de crédito", description: "Claves de plan. Las equivalencias con modalidades de cálculo están pendientes." },
+  "tipos-inversion": { label: "Tipos de inversión", description: "Clasificación de contratos de inversión." },
+  frecuencias: { label: "Frecuencias", description: "Periodicidad de cuotas y rendimientos." },
+  "conceptos-cobro": { label: "Conceptos de cobro", description: "Conceptos que se cobran a acreditados." },
+  "conceptos-pago": { label: "Conceptos de pago", description: "Conceptos pagados a inversionistas o terceros." },
+  estados: { label: "Estados geográficos", description: "Entidades federativas para domicilios." },
+  "tipos-garantia": { label: "Tipos de garantía", description: "Clasificación de garantías." },
+  proveedores: { label: "Proveedores", description: "Proveedores de GPS, seguros u otros servicios.", scopeNote: "Puede implicar ampliación de alcance: pendiente de aprobación." },
+  "promotores-credito": { label: "Promotores de créditos", description: "Promotores asociados a expedientes de crédito." },
+  "promotores-inversion": { label: "Promotores de inversiones", description: "Promotores asociados a inversiones." },
+};
+
+/** Catálogos generales que no dependen de la empresa. Los demás se migran de Access. */
+export function baseCatalogs(): Pick<Record<CatalogName, CatalogItem[]>, "empresas" | "planes-credito" | "tipos-garantia"> {
+  return {
+    empresas: [
+      { id: "emp-ap", companyId: "apsara", key: "AP", name: "APSARA", status: "Activo", notes: "Base Access APSARA." },
+      { id: "emp-as", companyId: "ashir", key: "AS", name: "ASHIR", status: "Activo", notes: "Base Access ASHIR." },
+    ],
+    "planes-credito": [
+      { id: "pl-a", companyId: "ambas", key: "CAPITAL-VENC", name: "Intereses mensuales y capital al vencimiento", status: "Activo", notes: "" },
+      { id: "pl-b", companyId: "ambas", key: "SALDOS-INS", name: "Amortización sobre saldos insolutos", status: "Activo", notes: "" },
+      { id: "pl-c", companyId: "ambas", key: "PAGO-FIJO", name: "Pago fijo mensual", status: "Activo", notes: "" },
+    ],
+    "tipos-garantia": [
+      { id: "tg-veh", companyId: "ambas", key: "VEH", name: "Vehículo", status: "Activo", notes: "" },
+      { id: "tg-inm", companyId: "ambas", key: "INM", name: "Inmueble", status: "Activo", notes: "" },
+      { id: "tg-maq", companyId: "ambas", key: "MAQ", name: "Maquinaria", status: "Activo", notes: "" },
+      { id: "tg-otr", companyId: "ambas", key: "OTR", name: "Otro (prendaria, joyería…)", status: "Activo", notes: "" },
+    ],
+  };
+}
