@@ -105,6 +105,9 @@ export function addDays(iso: string, n: number): string {
 export function diffDays(a: string, b: string): number {
   return toDays(a) - toDays(b);
 }
+/** Primer día del mes de la fecha dada (por omisión, el mes de la fecha de corte = hoy). */
+export const monthStart = (iso: string = CUTOFF): string => `${iso.slice(0, 7)}-01`;
+
 export function addMonths(iso: string, n: number): string {
   const [y, m, d] = parts(iso);
   const total = y * 12 + (m - 1) + n;
