@@ -126,6 +126,46 @@ const zeroDebt = (): Debt => ({ capital: 0, interest: 0, interestFuture: 0, late
 /** Días de gracia antes de considerar moratorio (consulta DetalleSaldosX: Vencimiento + 10). */
 export const LATE_GRACE_DAYS = 10;
 
+/**
+ * Posición del crédito según la consulta `ConCliente` de Access (sobre `DetalleSaldosX`):
+ * - SaldoCapital = Σ CAPITAL (Importe − PagoSaldo)
+ * - SaldoVenc    = Σ INT MES vencidos (Date() > Vencimiento) con saldo ≥ $0.50
+ * - Moratorios   = Σ INT MES: SaldoMorat si existe; si no, saldo × IntMoratorio cuando Date() > Vencimiento + 10 y saldo ≥ $0.50
+ * - PagoPend     = SaldoVenc + Moratorios
+ * - PagoLiquid   = SaldoCapital + SaldoVenc + Moratorios
+ * - Aforo        = Σ valor de garantías ÷ PagoLiquid (consulta ConCliente1)
+ * Los créditos CANCELADO no cuentan. Los moratorios calculados por la regla son una estimación de Access, no un cargo registrado.
+ */
+export interface AccessPosition {
+  saldoCapital: number;
+  saldoVenc: number;
+  moratoriosRegistrados: number;
+  moratoriosCalculados: number;
+  pagoPend: number;
+  pagoLiquid: number;
+}
+export function accessPosition(summary: CreditSummary): AccessPosition {
+  const p: AccessPosition = { saldoCapital: 0, saldoVenc: 0, moratoriosRegistrados: 0, moratoriosCalculados: 0, pagoPend: 0, pagoLiquid: 0 };
+  if (summary.credit.closedStatus === "Cancelado") return p;
+  const lateRate = summary.credit.lateRate.period === "mensual" ? summary.credit.lateRate.value : summary.credit.lateRate.value / 12;
+  for (const r of summary.rows) {
+    const bal = balanceOf(r);
+    if (r.kind === "capital") p.saldoCapital += bal;
+    else if (r.kind === "interes") {
+      const pend = bal >= 50 ? bal : 0;
+      if (pend && r.dueDate < CUTOFF) p.saldoVenc += pend;
+      if (lateOf(r) > 0) p.moratoriosRegistrados += lateOf(r);
+      else if (pend && diffDays(CUTOFF, r.dueDate) > LATE_GRACE_DAYS) p.moratoriosCalculados += Math.round((pend * lateRate) / 100);
+    }
+  }
+  const mor = p.moratoriosRegistrados + p.moratoriosCalculados;
+  p.pagoPend = p.saldoVenc + mor;
+  p.pagoLiquid = p.saldoCapital + p.saldoVenc + mor;
+  return p;
+}
+/** Aforo de Access: valor de garantías ÷ PagoLiquid; null si no hay pago de liquidación. */
+export const accessAforo = (guaranteeValue: number, pagoLiquid: number): number | null => (pagoLiquid > 0 ? guaranteeValue / pagoLiquid : null);
+
 export function creditDebt(summary: CreditSummary): Debt {
   const d = zeroDebt();
   if (summary.credit.closedStatus) return d;

@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { makeActions } from "../src/domain/actions";
 import { COMPANIES } from "../src/domain/config";
-import { creditDebt, creditStatement, expenseStatus, expenseTotals, filterStatement, investmentRates, listExpenses, matchCandidates, coverageStatus } from "../src/domain/finance";
+import { accessAforo, accessPosition, creditDebt, creditStatement, expenseStatus, expenseTotals, filterStatement, investmentRates, listExpenses, matchCandidates, coverageStatus } from "../src/domain/finance";
 import { bankFingerprint, interpretCsv, parseAmount, parseDate, safeCell, splitCsv, DEFAULT_MAPPING } from "../src/domain/recon";
 import { summarizeCredit } from "../src/domain/selectors";
 import { missingFields, renderTemplate, defaultTemplates } from "../src/domain/templates";
@@ -304,4 +304,23 @@ test("cargos sueltos: la revisión reclasifica sin cambiar el importe", () => {
   assert.equal(e.cents, 655_172);
   assert.equal(e.review?.previousKind, "otro");
   void h;
+});
+
+test("consulta ConCliente de Access: pago pendiente, liquidación y aforo (umbral $0.50)", () => {
+  const xs: Installment[] = [
+    ...rows,
+    row("i3", "interes", "2024-04-15", 300_000, 299_960), // residuo de $0.40: Access no lo considera saldo
+    row("i4", "interes", "2024-05-15", 300_000, 300_000, { lateFeeCents: 5_000 }), // moratorio arrastrado (SaldoMorat)
+  ];
+  const p = accessPosition(summarizeCredit(credit, xs));
+  assert.equal(p.saldoCapital, 10_000_000);
+  assert.equal(p.saldoVenc, 300_000); // sólo i2; el residuo de i3 queda fuera y los gastos no cuentan
+  assert.equal(p.moratoriosCalculados, 30_000); // 300,000 × 10 % después de vencimiento + 10 días
+  assert.equal(p.moratoriosRegistrados, 5_000);
+  assert.equal(p.pagoPend, 335_000);
+  assert.equal(p.pagoLiquid, 10_335_000);
+  assert.equal(accessAforo(20_670_000, p.pagoLiquid), 2);
+  assert.equal(accessAforo(1_000, 0), null);
+  const cancelled = accessPosition(summarizeCredit({ ...credit, closedStatus: "Cancelado" } as Credit, xs));
+  assert.equal(cancelled.pagoLiquid, 0);
 });

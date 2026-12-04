@@ -112,10 +112,6 @@ export interface CreditSummary {
   lateFee: number;
   pendingTotal: number;
   nextDue?: { date: string; amount: number };
-  /** Liquidación ILUSTRATIVA: capital pendiente + conceptos vencidos + moratorios + IVA vencido. No incluye intereses futuros. */
-  liquidation: number;
-  /** Importe requerido de ejemplo: todo lo vencido + próximo vencimiento. */
-  required: number;
   monthlyPayment: number;
   overdueDays: number;
 }
@@ -136,7 +132,7 @@ function closedSummary(credit: Credit, all: Installment[]): CreditSummary {
     credit, rows, status: "Liquidado", capitalBalance: 0, capitalPaid: paidByKind.capital, interestPaid: paidByKind.interes, interestPending: 0, interestOverdue: 0,
     paidByKind, pendingByKind: zeroKinds(), otherPaid, otherPending: 0, latePaid, vatPending: 0, vatPaid,
     totalPaid: Object.values(paidByKind).reduce((x, v) => x + v, 0) + latePaid + vatPaid,
-    overdue: 0, lateFee: 0, pendingTotal: 0, nextDue: undefined, liquidation: 0, required: 0,
+    overdue: 0, lateFee: 0, pendingTotal: 0, nextDue: undefined,
     monthlyPayment: rows.find((r) => r.kind === "interes")?.originalCents ?? 0, overdueDays: 0,
   };
 }
@@ -151,8 +147,6 @@ export function summarizeCredit(credit: Credit, all: Installment[]): CreditSumma
     lateFee = 0,
     vatPending = 0,
     vatPaid = 0,
-    overdueNonCapital = 0,
-    overdueVat = 0,
     interestOverdue = 0;
   let oldestOverdue: string | undefined;
   for (const r of rows) {
@@ -165,8 +159,6 @@ export function summarizeCredit(credit: Credit, all: Installment[]): CreditSumma
     vatPaid += r.vatPaidCents ?? 0;
     if (r.dueDate < CUTOFF && (bal > 0 || lateOf(r) > 0 || vatOf(r) > 0)) {
       overdue += bal;
-      overdueVat += vatOf(r);
-      if (r.kind !== "capital") overdueNonCapital += bal;
       if (r.kind === "interes") interestOverdue += bal;
       if (bal > 0 && (!oldestOverdue || r.dueDate < oldestOverdue)) oldestOverdue = r.dueDate;
     }
@@ -201,8 +193,6 @@ export function summarizeCredit(credit: Credit, all: Installment[]): CreditSumma
     lateFee,
     pendingTotal,
     nextDue,
-    liquidation: pendingByKind.capital + overdueNonCapital + lateFee + overdueVat,
-    required: overdue + lateFee + overdueVat + (nextDue?.amount ?? 0),
     monthlyPayment,
     overdueDays: oldestOverdue ? diffDays(CUTOFF, oldestOverdue) : 0,
   };
