@@ -231,7 +231,7 @@ export function creditStatement(credit: Credit, installments: Installment[], col
     if (r.kind === "capital") continue; // el capital se carga una sola vez en el otorgamiento
     if (r.kind === "interes") {
       if (r.dueDate > CUTOFF) continue; // intereses futuros no son exigibles
-      drafts.push({ ...blank, key: `c-${r.id}`, date: r.dueDate, kind: "Interés ordinario", concept: `Interés ${r.concept}`, reference: r.docId, charge: r.originalCents, chargeVat: r.vatCents ?? 0, tiebreak: r.id });
+      drafts.push({ ...blank, key: `c-${r.id}`, date: r.dueDate, kind: "Interés ordinario", concept: /^int/i.test(r.concept) ? r.concept : `Interés ${r.concept}`, reference: r.docId, charge: r.originalCents, chargeVat: r.vatCents ?? 0, tiebreak: r.id });
     } else {
       const date = r.expense?.date ?? r.dueDate;
       if (date > CUTOFF) continue;

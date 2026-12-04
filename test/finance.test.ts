@@ -214,3 +214,94 @@ test("inversiones: tasas individuales por inversión", () => {
   assert.equal(investmentRates([inv(1.5, "mensual"), inv(1.5, "mensual")]), "1.5% mensual");
   assert.equal(investmentRates([inv(1.5, "mensual"), inv(18, "anual")]), "2 tasas distintas");
 });
+
+/* ---------------- Auditoría final: tesorería, conciliación y calendarios ---------------- */
+
+test("gastos: cancelar el cobro NO genera entradas de dinero ni revierte la salida", () => {
+  const h = harness();
+  const r = h.a.registerExpense({ creditId: "cr1", concept: "GTOS NOTARIA", kind: "gastos", date: "2024-03-01", description: "", notes: "", amountCents: 80_000, outflow: { method: "transferencia", accountId: "ac1" } });
+  const id = (r as { id: string }).id;
+  const before = h.get();
+  assert.ok(h.a.cancelExpense(id, "Se condona al cliente").ok);
+  const s = h.get();
+  assert.equal(s.ledgerMovements.length, before.ledgerMovements.length);
+  assert.equal(s.ledgerMovements[0].status, "Emitido"); // la salida ocurrió y se conserva
+  assert.equal(s.cashMovements.length, before.cashMovements.length);
+  assert.ok(s.installments.find((x) => x.id === id)?.expense?.cancelled);
+});
+
+test("gastos: corrección de registro erróneo y reembolso real son operaciones distintas", () => {
+  const h = harness();
+  const r = h.a.registerExpense({ creditId: "cr1", concept: "GTOS NOTARIA", kind: "gastos", date: "2024-03-01", description: "", notes: "", amountCents: 80_000, outflow: { method: "transferencia", accountId: "ac1" } });
+  const id = (r as { id: string }).id;
+  // Reembolso real: entrada nueva, no toca la salida original ni lo que debe el cliente.
+  assert.equal(h.a.registerExpenseRefund(id, { date: "2024-03-05", amountCents: 90_000, method: "transferencia", accountId: "ac1", reference: "R", notes: "" }).ok, false); // excede
+  assert.ok(h.a.registerExpenseRefund(id, { date: "2024-03-05", amountCents: 30_000, method: "transferencia", accountId: "ac1", reference: "R", notes: "Notaría" }).ok);
+  let s = h.get();
+  assert.equal(s.ledgerMovements.filter((l) => l.type === "deposito").length, 1);
+  assert.equal(s.installments.find((x) => x.id === id)?.expense?.cancelled, undefined);
+  // Corrección: la salida queda Cancelada (no se borra) y no se puede repetir.
+  assert.ok(h.a.correctExpenseOutflow(id, "La transferencia nunca salió").ok);
+  s = h.get();
+  assert.equal(s.ledgerMovements.find((l) => l.type === "retiro")?.status, "Cancelado");
+  assert.equal(h.a.correctExpenseOutflow(id, "otra vez").ok, false);
+});
+
+test("conciliación: dirección, línea ya conciliada y periodo cerrado", () => {
+  const h = harness();
+  const csv = "Fecha,Concepto,Referencia,Deposito,Retiro,Saldo\n01/03/2024,PAGO,R1,800.00,,1\n02/03/2024,RETIRO,R2,,800.00,1\n";
+  const ok = interpretCsv(splitCsv(csv, ","), DEFAULT_MAPPING).filter((l) => !l.error);
+  assert.ok(h.a.importBankStatement({ accountId: "ac1", fileName: "e.csv", fileHash: "c".repeat(64), mapping: DEFAULT_MAPPING, invalid: 0, lines: ok }).ok);
+  const r = h.a.registerExpense({ creditId: "cr1", concept: "GTOS", kind: "gastos", date: "2024-03-02", description: "", notes: "", amountCents: 80_000, outflow: { method: "transferencia", accountId: "ac1" } });
+  assert.ok(r.ok);
+  const s = h.get();
+  const dep = s.bankLines.find((l) => l.depositCents)!;
+  const wd = s.bankLines.find((l) => l.withdrawalCents)!;
+  const out = s.ledgerMovements[0];
+  // Un depósito no concilia con una salida.
+  assert.equal(h.a.confirmMatch(dep.id, { type: "ledger", id: out.id }).ok, false);
+  assert.ok(h.a.confirmMatch(wd.id, { type: "ledger", id: out.id }).ok);
+  // Una línea conciliada no se vuelve a conciliar sin deshacer.
+  assert.equal(h.a.confirmMatch(wd.id, { type: "ledger", id: out.id }).ok, false);
+  // Deshacer exige motivo.
+  assert.equal(h.a.unmatchLine(wd.id, "").ok, false);
+  // Cerrado el periodo, la línea ya no puede modificarse y no se permiten cierres traslapados.
+  assert.ok(h.a.closeReconciliation({ accountId: "ac1", periodFrom: "2024-03-01", periodTo: "2024-03-31", notes: "" }).ok);
+  assert.equal(h.a.unmatchLine(wd.id, "Error").ok, false);
+  assert.equal(h.a.closeReconciliation({ accountId: "ac1", periodFrom: "2024-03-15", periodTo: "2024-04-15", notes: "" }).ok, false);
+});
+
+test("calendarios nuevos: pendientes de validar, sin documentos oficiales hasta autorizar", () => {
+  const h = harness();
+  const id = h.a.addCredit({
+    credit: { clientId: "cl1", channel: "transferencia", mode: "saldos_insolutos", creditType: "Prueba", startDate: "2024-05-10", principalCents: 1_000_000, term: 6, termUnit: "meses", rate: { value: 3, period: "mensual" }, lateRate: { value: 10, period: "mensual" }, promoterIds: [] } as never,
+    guarantees: [],
+    extras: [],
+  });
+  const cr = h.get().credits.find((c) => c.id === id)!;
+  assert.equal(cr.scheduleReview?.status, "Pendiente de validar");
+  assert.ok((cr.scheduleReview?.rules.length ?? 0) >= 2);
+  // El crédito migrado (fixture) no se marca.
+  assert.equal(h.get().credits.find((c) => c.id === "cr1")?.scheduleReview, undefined);
+  assert.equal(h.a.authorizeCreditSchedule(id, "").ok, false);
+  assert.ok(h.a.authorizeCreditSchedule(id, "Importes confirmados con la empresa").ok);
+  assert.equal(h.get().credits.find((c) => c.id === id)?.scheduleReview?.status, "Autorizado");
+});
+
+test("cargos sueltos: la revisión reclasifica sin cambiar el importe", () => {
+  const h = harness();
+  const s0 = h.get();
+  const c = { ...col("x", "2024-03-01", []), extras: [{ id: "e1", label: "ANUALIDAD", cents: 655_172, kind: "otro" as const, legacyReview: true }] };
+  const h2 = (() => {
+    let s = { ...s0, collections: [c] } as DemoState;
+    const a = makeActions((fn) => { s = fn(s); }, () => "apsara", () => "Prueba", () => "u1");
+    return { a, get: () => s };
+  })();
+  assert.equal(h2.a.reviewCollectionExtra("x", "e1", { kind: "gps", note: "" }).ok, false);
+  assert.ok(h2.a.reviewCollectionExtra("x", "e1", { kind: "gps", note: "Anualidad GPS según recibo" }).ok);
+  const e = h2.get().collections[0].extras[0];
+  assert.equal(e.kind, "gps");
+  assert.equal(e.cents, 655_172);
+  assert.equal(e.review?.previousKind, "otro");
+  void h;
+});

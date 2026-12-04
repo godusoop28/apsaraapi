@@ -1,7 +1,7 @@
 import { addMonths, CUTOFF, money, nowStamp, nowTime } from "./format";
-import { isExpenseKind } from "./finance";
+import { accountMovements, isExpenseKind } from "./finance";
 import { bankFingerprint } from "./recon";
-import { buildSchedule } from "./schedule";
+import { buildSchedule, pendingCreditRules, pendingInvestmentRules } from "./schedule";
 import { balanceOf, collectionTotal } from "./selectors";
 import { defaultTemplates, missingFields, pickTemplate, templateData, TEMPLATE_LABEL } from "./templates";
 import type {
@@ -78,6 +78,8 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
     const { n, seq } = bump(s, cid, "cash");
     return { ...s, seq, cashMovements: [...s.cashMovements, { ...c, id: `${IDP[cid]}cj${pad(n)}`, folio: `${prefix(s, cid)}-CJ-${n}` }] };
   };
+  /** Una línea bancaria dentro de un periodo de conciliación cerrado ya no puede modificarse. */
+  const closedPeriod = (s: DemoState, line: BankLine) => (s.reconciliations ?? []).find((r) => r.accountId === line.accountId && line.date >= r.periodFrom && line.date <= r.periodTo);
   /** Barrera de escritura: ninguna operación desde la vista consolidada ni hacia otra empresa. */
   const guard = (cid: CompanyId): string | null => {
     const ctx = getCompany();
@@ -87,6 +89,39 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
   };
   const rejected = (s: DemoState, module: string, reason: string): DemoState =>
     audit(s, { companyId: getCompany(), module, action: "Operación rechazada", folio: "—", detail: reason, result: "Rechazado" });
+
+  const authorizeSchedule = (kind: "credit" | "investment", id: string, notes: string): WriteResult => {
+    let result: WriteResult = { ok: false, reason: "" };
+    const mod = kind === "credit" ? "Créditos" : "Inversiones";
+    set((s) => {
+      const src = kind === "credit" ? s.credits.find((c) => c.id === id) : s.investments.find((i) => i.id === id);
+      if (!src) {
+        result = { ok: false, reason: "Operación inexistente" };
+        return s;
+      }
+      const g = guard(src.companyId);
+      if (g) {
+        result = { ok: false, reason: g };
+        return rejected(s, mod, g);
+      }
+      if (src.scheduleReview?.status !== "Pendiente de validar") {
+        result = { ok: false, reason: "La operación no tiene un calendario pendiente de validar." };
+        return s;
+      }
+      if (notes.trim().length < 3) {
+        result = { ok: false, reason: "Describe qué se revisó (reglas y conceptos confirmados)." };
+        return s;
+      }
+      const review = { ...src.scheduleReview, status: "Autorizado" as const, authorizedBy: actor(), authorizedAt: nowStamp(), notes: notes.trim() };
+      const ns =
+        kind === "credit"
+          ? { ...s, credits: s.credits.map((c) => (c.id === id ? { ...c, scheduleReview: review } : c)) }
+          : { ...s, investments: s.investments.map((i) => (i.id === id ? { ...i, scheduleReview: review } : i)) };
+      result = { ok: true, id };
+      return audit(ns, { companyId: src.companyId, module: mod, action: "Calendario autorizado", folio: src.key, detail: notes.trim().slice(0, 200), result: "Éxito" });
+    });
+    return result;
+  };
 
   return {
     registerCollection(input: {
@@ -127,6 +162,22 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         if (input.allocations.some((a) => a.toBalanceCents < 0 || a.toLateFeeCents < 0 || (a.toVatCents ?? 0) < 0)) {
           result = { ok: false, reason: "Los importes aplicados no pueden ser negativos." };
           return rejected(s, "Cobranza", "Importes negativos");
+        }
+        // Ninguna partida recibe más que su saldo pendiente (también si se repite en el mismo cobro o si dos cobros
+        // llegan al mismo tiempo: la API los procesa en serie y el segundo ve el saldo ya aplicado).
+        const perInst = new Map<string, number>();
+        for (const a of input.allocations) perInst.set(a.installmentId, (perInst.get(a.installmentId) ?? 0) + a.toBalanceCents);
+        for (const [instId, amount] of perInst) {
+          const r = s.installments.find((x) => x.id === instId)!;
+          if (amount > balanceOf(r)) {
+            result = { ok: false, reason: `El pago a ${r.concept} (${fmt(amount)}) excede su saldo pendiente (${fmt(balanceOf(r))}).` };
+            return rejected(s, "Cobranza", "Pago mayor al saldo de la partida");
+          }
+        }
+        const totalIn = input.allocations.reduce((x, a) => x + a.toBalanceCents + a.toLateFeeCents + (a.toVatCents ?? 0), 0) + input.extras.reduce((x, e) => x + Math.max(0, e.cents) + Math.max(0, e.vatCents ?? 0), 0);
+        if (totalIn <= 0) {
+          result = { ok: false, reason: "El cobro no tiene importes." };
+          return s;
         }
         // Gastos y gestiones: no se recupera más del saldo pendiente ni se aplica a un gasto cancelado.
         for (const a of input.allocations) {
@@ -278,6 +329,8 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           notesGeneral: { text: notes || "Crédito registrado en el sistema.", author: actor(), date: CUTOFF },
           notesCollection: { text: "Sin observaciones de cobranza.", author: actor(), date: CUTOFF },
           extraConcepts: input.extras,
+          scheduleReview: { status: "Pendiente de validar", rules: pendingCreditRules(rest.mode, rest.startDate, rest.firstDueDate, !!profile.taxFieldsEnabled), generatedBy: actor(), generatedAt: nowStamp() },
+          disbursementAccountId: rest.disbursementAccountId && s.accounts.some((x) => x.id === rest.disbursementAccountId && x.companyId === cid) ? rest.disbursementAccountId : undefined,
           demo: true,
         };
         const rows = buildSchedule({
@@ -370,7 +423,7 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         s = { ...s, seq: a2.seq };
         id = `${IDP[cid]}in${pad(a1.n, 2)}`;
         const key = `${prefix(s, cid)}-INV-${pad(a1.n, 3)}`;
-        const inv: Investment = { investmentType: "Inversión a plazo", ...v, id, key, companyId: cid, dueDate: addMonths(v.startDate, v.term), demo: true };
+        const inv: Investment = { investmentType: "Inversión a plazo", ...v, id, key, companyId: cid, dueDate: addMonths(v.startDate, v.term), demo: true, scheduleReview: { status: "Pendiente de validar", rules: pendingInvestmentRules(v.frequency), generatedBy: actor(), generatedAt: nowStamp() } };
         const acc = s.accounts.find((x) => x.id === accountId && x.companyId === cid);
         const mv: InvestmentMovement = { id: `${IDP[cid]}im${pad(a2.n, 3)}`, companyId: cid, folio: `${prefix(s, cid)}-MI-${a2.n}`, investmentId: id, type: "Aportación", recordedAt: CUTOFF, paidAt: v.startDate, amountCents: v.principalCents, method: v.channel, accountId: acc?.id, bank: s.banks.find((b) => b.id === acc?.bankId)?.name, reference, status: "Emitido", notes: "Inversión recibida (simulación)" };
         s = { ...s, investments: [...s.investments, inv], investmentMovements: [...s.investmentMovements, mv] };
@@ -605,17 +658,116 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           result = { ok: false, reason: "Indica el motivo de la cancelación." };
           return s;
         }
+        // Sólo se cancela el DERECHO DE COBRO al cliente. La salida de tesorería (si la hubo) ocurrió y se conserva:
+        // corregir un registro de tesorería erróneo o registrar un reembolso real son operaciones distintas y autorizadas.
         const folio = r.expense?.folio ?? r.docId ?? r.id;
-        const o = r.expense?.outflow;
-        if (o?.ledgerMovementId) s = { ...s, ledgerMovements: (s.ledgerMovements ?? []).map((l) => (l.id === o.ledgerMovementId ? { ...l, status: "Cancelado" as const, cancelled: { at: nowStamp(), by: actor(), reason } } : l)) };
-        if (o?.cashMovementId) {
-          const cm = s.cashMovements.find((c) => c.id === o.cashMovementId);
-          if (cm) s = addCash(s, { companyId: r.companyId, date: CUTOFF, time: nowTime(), direction: "entrada", origin: "Ajuste", concept: `Cancelación de ${folio}`, party: cm.party, reference: `${folio}-C`, sourceType: "expense", sourceId: r.id, amountCents: cm.amountCents, operator: actor(), category: "gasto-recuperable" });
-        }
         const base = r.expense ?? { folio, date: r.dueDate, description: "", notes: "", createdBy: "Sistema Access", createdAt: "", origin: "access" as const };
         s = { ...s, installments: s.installments.map((x) => (x.id === id ? { ...x, expense: { ...base, cancelled: { at: nowStamp(), by: actor(), reason } } } : x)) };
         result = { ok: true, id };
-        return audit(s, { companyId: r.companyId, module: "Gastos y gestiones", action: "Gasto cancelado", folio, detail: reason, result: "Éxito" });
+        return audit(s, { companyId: r.companyId, module: "Gastos y gestiones", action: "Gasto cancelado (derecho de cobro)", folio, detail: `${reason} · la salida de tesorería se conserva`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /**
+     * Corrige un registro de tesorería ERRÓNEO asociado a un gasto (la salida nunca ocurrió o se capturó mal).
+     * Banco: el movimiento del libro se marca Cancelado (no se borra). Caja: los movimientos son inmutables, así que
+     * se registra un ajuste de corrección identificado como tal. Requiere autorización de Tesorería.
+     */
+    correctExpenseOutflow(id: string, reason: string): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s0) => {
+        let s = s0;
+        const r = s.installments.find((x) => x.id === id);
+        const o = r?.expense?.outflow;
+        if (!r || !isExpenseKind(r.kind) || !o || (!o.ledgerMovementId && !o.cashMovementId)) {
+          result = { ok: false, reason: "El gasto no tiene una salida de tesorería registrada en el sistema." };
+          return s;
+        }
+        const g = guard(r.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Tesorería", g);
+        }
+        if (o.corrected) {
+          result = { ok: false, reason: "La salida de este gasto ya fue corregida." };
+          return s;
+        }
+        if (!reason.trim()) {
+          result = { ok: false, reason: "Indica el motivo de la corrección." };
+          return s;
+        }
+        const folio = r.expense!.folio;
+        let adjustmentId: string | undefined;
+        if (o.ledgerMovementId) {
+          const lm = (s.ledgerMovements ?? []).find((l) => l.id === o.ledgerMovementId);
+          if (lm && s.bankLines.some((b) => b.match?.type === "ledger" && b.match.id === lm.id && b.status === "Conciliado")) {
+            result = { ok: false, reason: "La salida ya está conciliada con el estado de cuenta: deshaz primero la conciliación." };
+            return rejected(s, "Tesorería", "Corrección de salida conciliada");
+          }
+          s = { ...s, ledgerMovements: (s.ledgerMovements ?? []).map((l) => (l.id === o.ledgerMovementId ? { ...l, status: "Cancelado" as const, cancelled: { at: nowStamp(), by: actor(), reason: `Registro erróneo: ${reason}` } } : l)) };
+        }
+        if (o.cashMovementId) {
+          const cm = s.cashMovements.find((c) => c.id === o.cashMovementId);
+          if (cm) {
+            const before = s.cashMovements.length;
+            s = addCash(s, { companyId: r.companyId, date: CUTOFF, time: nowTime(), direction: "entrada", origin: "Ajuste", concept: `Corrección de registro erróneo ${folio}`, party: cm.party, reference: `${folio}-CORR`, sourceType: "expense", sourceId: r.id, amountCents: cm.amountCents, operator: actor(), category: "gasto-recuperable" });
+            if (s.cashMovements.length > before) adjustmentId = s.cashMovements[s.cashMovements.length - 1].id;
+          }
+        }
+        const corrected = { at: nowStamp(), by: actor(), reason, adjustmentId };
+        s = { ...s, installments: s.installments.map((x) => (x.id === id && x.expense?.outflow ? { ...x, expense: { ...x.expense, outflow: { ...x.expense.outflow, corrected } } } : x)) };
+        result = { ok: true, id };
+        return audit(s, { companyId: r.companyId, module: "Tesorería", action: "Corrección de salida de gasto", folio, detail: reason, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /** Registra un reembolso REAL recibido de un tercero por un gasto (entrada real de dinero, no una cancelación). */
+    registerExpenseRefund(id: string, v: { date: string; amountCents: number; method: PaymentMethod; accountId?: string; reference: string; notes: string }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s0) => {
+        let s = s0;
+        const r = s.installments.find((x) => x.id === id);
+        if (!r || !isExpenseKind(r.kind) || !r.expense) {
+          result = { ok: false, reason: "Gasto inexistente" };
+          return s;
+        }
+        const g = guard(r.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Tesorería", g);
+        }
+        const cid = r.companyId;
+        const spent = r.originalCents + (r.vatCents ?? 0);
+        const prev = (r.expense.refunds ?? []).reduce((x, f) => x + f.amountCents, 0);
+        if (!(v.amountCents > 0) || prev + v.amountCents > spent) {
+          result = { ok: false, reason: "El reembolso debe ser mayor a cero y no puede exceder el importe del gasto." };
+          return s;
+        }
+        if (v.method === "transferencia" && !s.accounts.some((a) => a.id === v.accountId && a.companyId === cid)) {
+          result = { ok: false, reason: "Selecciona la cuenta bancaria que recibió el reembolso." };
+          return s;
+        }
+        const folio = r.expense.folio;
+        const credit = s.credits.find((c) => c.id === r.creditId);
+        const n = (r.expense.refunds ?? []).length + 1;
+        let movementId: string | undefined;
+        if (v.method === "efectivo") {
+          const before = s.cashMovements.length;
+          s = addCash(s, { companyId: cid, date: v.date, time: nowTime(), direction: "entrada", origin: "Ajuste", concept: `Reembolso de gasto ${folio}`, party: v.notes || "Proveedor", reference: v.reference || `${folio}-R${n}`, sourceType: "expense", sourceId: r.id, amountCents: v.amountCents, operator: actor(), category: "gasto-recuperable" });
+          if (s.cashMovements.length > before) movementId = s.cashMovements[s.cashMovements.length - 1].id;
+        } else if (v.accountId) {
+          const l = bumpX(s, cid, "ledger");
+          s = { ...s, seq: l.seq };
+          const lm: LedgerMovement = { id: `${IDP[cid]}lm${pad(l.n, 5)}`, companyId: cid, folio: `${prefix(s, cid)}-MV-${l.n}`, date: v.date, time: nowTime(), type: "deposito", accountId: v.accountId, method: "transferencia", reference: v.reference || `${folio}-R${n}`, amountCents: v.amountCents, concept: `Reembolso de gasto ${folio}`, party: v.notes || "Proveedor", sourceKey: credit?.key ?? "", status: "Emitido", category: "gasto-recuperable", sourceType: "expense", sourceId: r.id, operator: actor(), origin: "sistema" };
+          s = { ...s, ledgerMovements: [...(s.ledgerMovements ?? []), lm] };
+          movementId = lm.id;
+        }
+        const refund = { id: `${r.id}-r${n}`, date: v.date, amountCents: v.amountCents, method: v.method, accountId: v.accountId, reference: v.reference, notes: v.notes, movementId, by: actor(), at: nowStamp() };
+        s = { ...s, installments: s.installments.map((x) => (x.id === id && x.expense ? { ...x, expense: { ...x.expense, refunds: [...(x.expense.refunds ?? []), refund] } } : x)) };
+        result = { ok: true, id };
+        return audit(s, { companyId: cid, module: "Tesorería", action: "Reembolso de gasto recibido", folio, detail: `${(v.amountCents / 100).toFixed(2)} · ${v.method}`, result: "Éxito" });
       });
       return result;
     },
@@ -751,6 +903,15 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           result = { ok: false, reason: g };
           return rejected(s, "Conciliación bancaria", g);
         }
+        const closed = closedPeriod(s, line);
+        if (closed) {
+          result = { ok: false, reason: `La línea pertenece al periodo cerrado ${closed.folio}; no puede modificarse.` };
+          return rejected(s, "Conciliación bancaria", "Línea en periodo cerrado");
+        }
+        if (line.match) {
+          result = { ok: false, reason: "La línea ya está conciliada. Deshaz primero la conciliación (queda en bitácora)." };
+          return s;
+        }
         if ((s.bankLines ?? []).some((l) => l.id !== lineId && l.match?.type === target.type && l.match.id === target.id)) {
           result = { ok: false, reason: "Ese movimiento del sistema ya está conciliado con otra línea del banco." };
           return s;
@@ -771,6 +932,12 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         if (!ok) {
           result = { ok: false, reason: "El movimiento del sistema no existe, está cancelado o pertenece a otra cuenta." };
           return rejected(s, "Conciliación bancaria", "Coincidencia inválida");
+        }
+        // Un depósito sólo concilia con una entrada y un retiro con una salida.
+        const sysDir = accountMovements(s, line.accountId).find((m) => m.type === target.type && m.id === target.id)?.direction;
+        if (sysDir !== (line.depositCents ? "deposito" : "retiro")) {
+          result = { ok: false, reason: "La dirección no coincide: un depósito sólo concilia con una entrada y un retiro con una salida." };
+          return rejected(s, "Conciliación bancaria", "Dirección distinta");
         }
         const bankAmount = line.depositCents || line.withdrawalCents;
         const status = amount === bankAmount ? ("Conciliado" as const) : ("Diferencia detectada" as const);
@@ -793,6 +960,15 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         if (g) {
           result = { ok: false, reason: g };
           return rejected(s, "Conciliación bancaria", g);
+        }
+        const closedU = closedPeriod(s, line);
+        if (closedU) {
+          result = { ok: false, reason: `La línea pertenece al periodo cerrado ${closedU.folio}; no puede modificarse.` };
+          return rejected(s, "Conciliación bancaria", "Línea en periodo cerrado");
+        }
+        if (!reason.trim()) {
+          result = { ok: false, reason: "Indica el motivo para deshacer la conciliación." };
+          return s;
         }
         result = { ok: true, id: lineId };
         const ns = { ...s, bankLines: s.bankLines.map((l) => (l.id === lineId ? { ...l, status: "Pendiente" as const, match: undefined, notes: reason ? `${l.notes ? `${l.notes} · ` : ""}Conciliación deshecha: ${reason}` : l.notes } : l)) };
@@ -819,6 +995,11 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           result = { ok: false, reason: "La línea está conciliada. Deshaz la conciliación para clasificarla." };
           return s;
         }
+        const closedC = closedPeriod(s, line);
+        if (closedC) {
+          result = { ok: false, reason: `La línea pertenece al periodo cerrado ${closedC.folio}; no puede modificarse.` };
+          return rejected(s, "Conciliación bancaria", "Línea en periodo cerrado");
+        }
         result = { ok: true, id: lineId };
         const ns = { ...s, bankLines: s.bankLines.map((l) => (l.id === lineId ? { ...l, status: v.status, classification: v.classification.slice(0, 120), notes: v.notes.slice(0, 500) } : l)) };
         return audit(ns, { companyId: line.companyId, module: "Conciliación bancaria", action: "Línea clasificada", folio: lineId, detail: `${v.status} · ${v.classification}`, result: "Éxito" });
@@ -839,6 +1020,15 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         if (g) {
           result = { ok: false, reason: g };
           return rejected(s, "Conciliación bancaria", g);
+        }
+        if (v.periodFrom > v.periodTo) {
+          result = { ok: false, reason: "El periodo es inválido." };
+          return s;
+        }
+        const overlap = (s.reconciliations ?? []).find((r) => r.accountId === acc.id && r.periodFrom <= v.periodTo && v.periodFrom <= r.periodTo);
+        if (overlap) {
+          result = { ok: false, reason: `El periodo se traslapa con el cierre ${overlap.folio} (${overlap.periodFrom} a ${overlap.periodTo}).` };
+          return rejected(s, "Conciliación bancaria", "Cierre traslapado");
         }
         const lines = (s.bankLines ?? []).filter((l) => l.accountId === acc.id && l.date >= v.periodFrom && l.date <= v.periodTo);
         if (!lines.length) {
@@ -948,6 +1138,41 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
 
     /* ======================= Documentos contractuales ======================= */
 
+    /** Revisión autorizada del calendario de un crédito nuevo (no recalcula importes: deja constancia de la validación). */
+    authorizeCreditSchedule(id: string, notes: string): WriteResult {
+      return authorizeSchedule("credit", id, notes);
+    },
+    authorizeInvestmentSchedule(id: string, notes: string): WriteResult {
+      return authorizeSchedule("investment", id, notes);
+    },
+
+    /** Revisión de un cargo suelto migrado: reclasifica el concepto sin modificar el importe ni el recibo. */
+    reviewCollectionExtra(collectionId: string, extraId: string, v: { kind: ConceptKind; note: string }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s) => {
+        const c = s.collections.find((x) => x.id === collectionId);
+        const e = c?.extras?.find((x) => x.id === extraId);
+        if (!c || !e) {
+          result = { ok: false, reason: "Cargo inexistente" };
+          return s;
+        }
+        const g = guard(c.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Cobranza", g);
+        }
+        if (v.note.trim().length < 3) {
+          result = { ok: false, reason: "Anota el motivo de la clasificación." };
+          return s;
+        }
+        const review = { by: actor(), at: nowStamp(), note: v.note.trim(), previousKind: e.kind };
+        const ns = { ...s, collections: s.collections.map((x) => (x.id === collectionId ? { ...x, extras: x.extras.map((y) => (y.id === extraId ? { ...y, kind: v.kind, legacyReview: false, review } : y)) } : x)) };
+        result = { ok: true, id: collectionId };
+        return audit(ns, { companyId: c.companyId, module: "Cobranza", action: "Cargo suelto revisado", folio: c.folio, detail: `${e.label} · ${e.kind ?? "otro"} → ${v.kind} · ${v.note.trim().slice(0, 120)}`, result: "Éxito" });
+      });
+      return result;
+    },
+
     generateDocument(v: { sourceType: "credit" | "investment"; sourceId: string; type: TemplateType; addendum?: { reason: string; effectiveDate: string; changes: string } }): WriteResult {
       let result: WriteResult = { ok: false, reason: "" };
       set((s0) => {
@@ -973,6 +1198,10 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         }
         const extra = v.addendum ? { addendum_motivo: v.addendum.reason, addendum_vigencia: v.addendum.effectiveDate, addendum_cambios: v.addendum.changes } : undefined;
         const snapshot = templateData(s, v.sourceType, v.sourceId, extra);
+        if (tpl.status === "Oficial" && src.scheduleReview?.status === "Pendiente de validar") {
+          result = { ok: false, reason: "El calendario de esta operación está pendiente de validar: sólo pueden generarse borradores hasta que se autorice." };
+          return rejected(s, "Documentos", "Documento oficial con calendario pendiente de validar");
+        }
         const missing = missingFields(tpl, snapshot);
         if (missing.length && tpl.status === "Oficial") {
           result = { ok: false, reason: `Faltan datos obligatorios: ${missing.join(", ")}.` };

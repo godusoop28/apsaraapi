@@ -65,7 +65,7 @@ export function scopeForUser(s: DemoState, u: SessionUser): DemoState {
   return out;
 }
 
-function hasPermission(s: DemoState, role: Role, module: string, perm: string): boolean {
+export function hasPermission(s: DemoState, role: Role, module: string, perm: string): boolean {
   if (role === "Administrador") return true;
   if (!module) return true;
   return !!(s.permissions as Record<string, Record<string, Record<string, boolean>>>)?.[role]?.[module]?.[perm];
@@ -123,6 +123,11 @@ const ENTITY_ID_ARG: Record<string, keyof DemoState> = {
   reverseCollection: "collections",
   updateGuarantee: "guarantees",
   cancelExpense: "installments",
+  correctExpenseOutflow: "installments",
+  reviewCollectionExtra: "collections",
+  authorizeCreditSchedule: "credits",
+  authorizeInvestmentSchedule: "investments",
+  registerExpenseRefund: "installments",
   cancelLedgerMovement: "ledgerMovements",
   confirmMatch: "bankLines",
   unmatchLine: "bankLines",
@@ -136,6 +141,20 @@ const GLOBAL_ACTIONS = new Set(["logView", "updateCompany", "upsertCatalogItem",
 
 export function runAction(user: SessionUser, company: CompanyContext, name: string, rawArgs: unknown, ip: string | null, internal = false): Promise<ActionOutcome> {
   return serialize(async () => {
+    try {
+      return await runActionInner(user, company, name, rawArgs, ip, internal);
+    } catch (e) {
+      // Los intentos denegados por la API (permiso o empresa) quedan en la bitácora, sin datos de la solicitud.
+      if (e instanceof HttpError && e.status === 403) {
+        await securityEvent({ companyId: company, actor: user.name, module: ACTIONS[name]?.module || "Seguridad", action: "Operación denegada", folio: name.slice(0, 40), detail: e.message.slice(0, 200), result: "Rechazado" }, user.id, ip).catch(() => {});
+      }
+      throw e;
+    }
+  });
+}
+
+async function runActionInner(user: SessionUser, company: CompanyContext, name: string, rawArgs: unknown, ip: string | null, internal: boolean): Promise<ActionOutcome> {
+  {
     const spec = Object.prototype.hasOwnProperty.call(ACTIONS, name) ? ACTIONS[name] : undefined;
     if (!spec || (spec.internal && !internal)) throw new HttpError(404, "Operación no disponible");
     if (!canAccessCompany(user, company)) throw new HttpError(403, "No tienes acceso a esta empresa");
@@ -190,7 +209,7 @@ export function runAction(user: SessionUser, company: CompanyContext, name: stri
     cache = next;
     stateVersion++;
     return { result: result ?? null, patch, version: stateVersion };
-  });
+  }
 }
 
 let evn = 0;

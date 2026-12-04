@@ -104,3 +104,28 @@ export const KIND_LABEL: Record<ConceptKind, string> = {
   gastos: "Gastos",
   otro: "Otros conceptos",
 };
+
+/**
+ * Reglas de Access que el generador del sistema NO reproduce con certeza (ver docs/AUDITORIA_FINAL_APSARA_ASHIR.md).
+ * Un crédito o inversión nuevo nace «Pendiente de validar»: su calendario es una simulación hasta que un usuario
+ * con permiso de autorizar lo revise. Los registros migrados de Access conservan sus importes y no se marcan.
+ */
+export function pendingCreditRules(mode: PlanMode, startDate: string, firstDueDate?: string, vat?: boolean): string[] {
+  const out = [
+    "Interés ordinario: el sistema calcula periodos completos sobre capital o saldo. Access recalcula los intereses no vencidos después de cada abono a capital (consultas ActIntMen1A/1B, ProrrateoIntereses).",
+    "Moratorio: Access cobra una sola vez la tasa moratoria sobre el saldo vencido a partir del día 11 (DetalleSaldosX); el sistema sólo lo estima, no lo carga.",
+  ];
+  const sd = Number(startDate.slice(8, 10));
+  const fd = firstDueDate ? Number(firstDueDate.slice(8, 10)) : sd;
+  if (sd !== 1 || fd !== sd) out.unshift("Primer periodo: Access prorratea el interés del mes 0 por días (base 30) y lo vence a fin de mes (AnexarIntMes0); el sistema genera un periodo completo.");
+  if (mode === "pago_fijo") out.push("Pagos fijos: ASHIR amortiza con la fórmula de AnexarCapital1B/1C y AnexarIntMesNC; confirmar redondeos y el último pago.");
+  if (vat) out.push("IVA: el porcentaje es el factor configurado en el perfil de la empresa; confirmar su aplicación por concepto.");
+  return out;
+}
+
+export function pendingInvestmentRules(frequency: string): string[] {
+  return [
+    `Rendimiento ${frequency.toLowerCase()}: Access calcula monto × tasa (× 2 si es bimestral), prorratea el primer rendimiento por días (REND 0) y el último (30M − k), y recalcula tras retiros de capital (ActRendMen2A/2B).`,
+    "IVA y retenciones del rendimiento: confirmar con la contadora si aplican y sobre qué base.",
+  ];
+}

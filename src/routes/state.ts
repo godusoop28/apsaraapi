@@ -3,7 +3,7 @@ import { z } from "zod";
 import { pool } from "../db";
 import type { CompanyContext } from "../domain/types";
 import { clientIp } from "../security/middleware";
-import { getState, HttpError, runAction, scopeForUser, stateVersion, visibleCompanies } from "../state/engine";
+import { getState, hasPermission, HttpError, runAction, scopeForUser, stateVersion, visibleCompanies } from "../state/engine";
 import { TABLES } from "../state/tables";
 
 export const state = Router();
@@ -53,9 +53,15 @@ state.get("/audit", async (req, res, next) => {
   }
 });
 
+/** La copia fiel de Access contiene datos personales: sólo roles con permiso de consulta en «Migración». */
+async function canReadLegacy(role: string) {
+  return hasPermission(await getState(), role as Parameters<typeof hasPermission>[1], "Migración", "consultar");
+}
+
 /** Consulta de la copia fiel de Access (sólo lectura). */
 state.get("/legacy/tables", async (req, res, next) => {
   try {
+    if (!(await canReadLegacy(req.user!.role))) return res.status(403).json({ error: "Tu rol no permite consultar la copia de Access" });
     const r = await pool.query(`SELECT company_id, table_name, count(*)::int AS rows FROM legacy_rows WHERE company_id = ANY($1::text[]) GROUP BY 1,2 ORDER BY 1,2`, [visibleCompanies(req.user!)]);
     res.json({ tables: r.rows });
   } catch (e) {
@@ -69,6 +75,7 @@ state.get("/legacy/:company/:table", async (req, res, next) => {
     const q = z.object({ offset: z.coerce.number().int().min(0).default(0), limit: z.coerce.number().int().min(1).max(500).default(100) }).safeParse(req.query);
     if (!p.success || !q.success) return res.status(400).json({ error: "Solicitud inválida" });
     if (!visibleCompanies(req.user!).includes(p.data.company)) return res.status(403).json({ error: "Sin acceso a esta empresa" });
+    if (!(await canReadLegacy(req.user!.role))) return res.status(403).json({ error: "Tu rol no permite consultar la copia de Access" });
     const r = await pool.query(`SELECT row_n, data FROM legacy_rows WHERE company_id = $1 AND table_name = $2 ORDER BY row_n OFFSET $3 LIMIT $4`, [p.data.company, p.data.table, q.data.offset, q.data.limit]);
     res.json({ rows: r.rows });
   } catch (e) {

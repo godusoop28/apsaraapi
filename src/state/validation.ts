@@ -206,6 +206,11 @@ export const ACTIONS: Record<string, ActionSpec> = {
     ]),
   },
   cancelExpense: { module: "Gastos y gestiones", perm: "cancelar", args: z.tuple([id, str(1000).min(3)]) },
+  authorizeCreditSchedule: { module: "Créditos", perm: "autorizar", args: z.tuple([id, str(1000).min(3)]) },
+  authorizeInvestmentSchedule: { module: "Inversiones", perm: "autorizar", args: z.tuple([id, str(1000).min(3)]) },
+  reviewCollectionExtra: { module: "Cobranza", perm: "editar", args: z.tuple([id, id, z.object({ kind: z.enum(["capital", "interes", "gps", "seguro", "gastos", "otro"]), note: str(500).min(3) })]) },
+  correctExpenseOutflow: { module: "Tesorería", perm: "autorizar", args: z.tuple([id, str(1000).min(3)]) },
+  registerExpenseRefund: { module: "Tesorería", perm: "registrar", args: z.tuple([id, z.object({ date: isoDate, amountCents: cents.min(1), method, accountId: optStr(80), reference: str(120), notes: str(500) })]) },
 
   // ---- Tesorería ----
   addLedgerMovement: {

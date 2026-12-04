@@ -186,6 +186,10 @@ export interface ExtraConcept {
   cents: number;
   kind?: ConceptKind;
   vatCents?: number;
+  /** Cargo suelto de Access (cobro con IdDocumento = 0) cuyo concepto no se pudo clasificar automáticamente. */
+  legacyReview?: boolean;
+  /** Revisión manual: sólo reclasifica el concepto; el importe original nunca cambia. */
+  review?: { by: string; at: string; note: string; previousKind?: ConceptKind };
 }
 
 /* ---------- Créditos ---------- */
@@ -200,12 +204,26 @@ export interface CreditRenewal {
   status: "Simulación pendiente de validar";
 }
 
+/** Revisión del calendario generado por el sistema para operaciones NUEVAS (no aplica a registros migrados). */
+export interface ScheduleReview {
+  status: "Pendiente de validar" | "Autorizado";
+  rules: string[];
+  generatedBy: string;
+  generatedAt: string;
+  authorizedBy?: string;
+  authorizedAt?: string;
+  notes?: string;
+}
+
 export interface Credit extends Owned {
   id: string;
+  scheduleReview?: ScheduleReview;
   key: string;
   clientId: string;
   /** Forma de pago habitual del crédito (no es la empresa). */
   channel: PaymentMethod;
+  /** Cuenta bancaria desde la que se desembolsó (transferencia). Sin dato = «sin cuenta asignada»: nunca se supone una. */
+  disbursementAccountId?: string;
   planCode: string;
   mode: PlanMode;
   creditType: string;
@@ -274,10 +292,15 @@ export interface ExpenseInfo {
   createdAt: string;
   origin: "access" | "sistema";
   /** Salida real de tesorería asociada (evita contabilizar dos veces la misma salida). */
-  outflow?: { method: PaymentMethod; accountId?: string; cashMovementId?: string; ledgerMovementId?: string; reference?: string };
+  outflow?: { method: PaymentMethod; accountId?: string; cashMovementId?: string; ledgerMovementId?: string; reference?: string; corrected?: { at: string; by: string; reason: string; adjustmentId?: string } };
   attachmentId?: string;
-  /** Cancelación autorizada: no se borra el registro, deja de sumar al adeudo. */
+  /**
+   * Cancelación del derecho de cobro: el cliente deja de deberlo. NO toca tesorería: la salida de dinero
+   * ocurrió y se conserva (cancelar un gasto nunca genera una entrada de dinero ficticia).
+   */
   cancelled?: { at: string; by: string; reason: string };
+  /** Reembolsos reales recibidos de un tercero (p. ej. el proveedor devuelve el pago): entradas reales de dinero. */
+  refunds?: { id: string; date: string; amountCents: number; method: PaymentMethod; accountId?: string; reference: string; notes: string; movementId?: string; by: string; at: string }[];
 }
 
 export type GuaranteeType = "Vehículo" | "Inmueble" | "Maquinaria" | "Otro";
@@ -414,6 +437,7 @@ export interface InvestmentScheduleRow {
 
 export interface Investment extends Owned {
   id: string;
+  scheduleReview?: ScheduleReview;
   key: string;
   investorId: string;
   investmentType: string;
