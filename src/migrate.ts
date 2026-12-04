@@ -1,9 +1,12 @@
+import type { PoolClient } from "pg";
 import { pool } from "./db";
-import { TABLES } from "./state/tables";
+import { buildPermissions, NEW_PERMISSION_MODULES } from "./domain/config";
+import { TABLES, TABLES_002, type EntityKey } from "./state/tables";
 
 /** Migraciones idempotentes del esquema. Se ejecutan al iniciar el servidor. */
-function entityDDL(): string {
-  return TABLES.map((t) => {
+function entityDDL(keys?: EntityKey[]): string {
+  const list = keys ? TABLES.filter((t) => keys.includes(t.key)) : TABLES.filter((t) => !TABLES_002.includes(t.key));
+  return list.map((t) => {
     const cols = [
       "id text PRIMARY KEY",
       "ord bigserial",
@@ -18,7 +21,7 @@ function entityDDL(): string {
   }).join("\n\n");
 }
 
-const MIGRATIONS: { id: string; sql: () => string }[] = [
+const MIGRATIONS: { id: string; sql: () => string; run?: (c: PoolClient) => Promise<void> }[] = [
   {
     id: "001_init",
     sql: () => `
@@ -88,6 +91,57 @@ CREATE INDEX IF NOT EXISTS legacy_rows_tbl_idx ON legacy_rows(company_id, table_
 ${entityDDL()}
 `,
   },
+  {
+    // Incremental y no destructiva: sólo crea tablas nuevas y agrega permisos de módulos nuevos.
+    id: "002_gastos_conciliacion_documentos",
+    sql: () => `
+${entityDDL(TABLES_002)}
+
+-- Contenido de archivos cargados (fuera del estado en memoria). Sólo se sirve por la ruta autenticada.
+CREATE TABLE IF NOT EXISTS file_blobs (
+  id text PRIMARY KEY,
+  company_id text NOT NULL CHECK (company_id IN ('apsara','ashir')),
+  mime text NOT NULL,
+  size int NOT NULL CHECK (size > 0 AND size <= 8388608),
+  sha256 text NOT NULL,
+  content bytea NOT NULL,
+  uploaded_by uuid,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS file_blobs_company_idx ON file_blobs(company_id);
+CREATE UNIQUE INDEX IF NOT EXISTS bank_lines_fingerprint_uq ON bank_lines(account_id, fingerprint);
+CREATE UNIQUE INDEX IF NOT EXISTS notification_reads_user_key_uq ON notification_reads(user_id, key);
+
+-- Solicitudes externas (función apagada por defecto). Nunca generan créditos automáticamente.
+CREATE TABLE IF NOT EXISTS loan_applications (
+  id text PRIMARY KEY,
+  company_id text NOT NULL CHECK (company_id IN ('apsara','ashir')),
+  data jsonb NOT NULL,
+  status text NOT NULL DEFAULT 'Recibida' CHECK (status IN ('Recibida','En revisión','Descartada','Convertida manualmente')),
+  ip text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+`,
+    run: async (c) => {
+      // Agrega a la matriz guardada SÓLO los módulos nuevos, con los valores por rol propuestos.
+      // No modifica ningún permiso que ya exista.
+      const r = await c.query<{ value: Record<string, Record<string, unknown>> }>("SELECT value FROM app_meta WHERE key = 'permissions'");
+      if (!r.rows.length) return;
+      const current = r.rows[0].value;
+      const defaults = buildPermissions() as unknown as Record<string, Record<string, unknown>>;
+      let changed = false;
+      for (const role of Object.keys(defaults)) {
+        current[role] ??= {};
+        for (const mod of NEW_PERMISSION_MODULES) {
+          if (current[role][mod] === undefined) {
+            current[role][mod] = defaults[role][mod];
+            changed = true;
+          }
+        }
+      }
+      if (changed) await c.query("UPDATE app_meta SET value = $1, updated_at = now() WHERE key = 'permissions'", [JSON.stringify(current)]);
+    },
+  },
 ];
 
 export async function migrate(): Promise<void> {
@@ -101,6 +155,7 @@ export async function migrate(): Promise<void> {
       await c.query("BEGIN");
       try {
         await c.query(m.sql());
+        if (m.run) await m.run(c);
         await c.query("INSERT INTO schema_migrations(id) VALUES ($1)", [m.id]);
         await c.query("COMMIT");
         console.log(`Migración aplicada: ${m.id}`);

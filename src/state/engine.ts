@@ -59,6 +59,9 @@ export function scopeForUser(s: DemoState, u: SessionUser): DemoState {
   out.cashOpening = { apsara: allowed.has("apsara") ? s.cashOpening.apsara : 0, ashir: allowed.has("ashir") ? s.cashOpening.ashir : 0 };
   out.cashOpeningCents = out.cashOpening.apsara + out.cashOpening.ashir;
   out.users = u.role === "Administrador" ? s.users : s.users.filter((x) => x.id === u.id);
+  // Las marcas de lectura de notificaciones son personales.
+  out.notificationReads = (s.notificationReads ?? []).filter((r) => r.userId === u.id && allowed.has(r.companyId));
+  out.templates = (s.templates ?? []).filter((t) => t.companyId === "ambas" || allowed.has(t.companyId));
   return out;
 }
 
@@ -116,16 +119,29 @@ export class HttpError extends Error {
   }
 }
 
-const ENTITY_ID_ARG: Record<string, keyof DemoState> = { reverseCollection: "collections", updateGuarantee: "guarantees" };
+const ENTITY_ID_ARG: Record<string, keyof DemoState> = {
+  reverseCollection: "collections",
+  updateGuarantee: "guarantees",
+  cancelExpense: "installments",
+  cancelLedgerMovement: "ledgerMovements",
+  confirmMatch: "bankLines",
+  unmatchLine: "bankLines",
+  classifyLine: "bankLines",
+  cancelGeneratedDoc: "generatedDocs",
+  setClientDocStatus: "clients",
+};
 
-export function runAction(user: SessionUser, company: CompanyContext, name: string, rawArgs: unknown, ip: string | null): Promise<ActionOutcome> {
+/** Operaciones que no dependen de la empresa activa (configuración general). */
+const GLOBAL_ACTIONS = new Set(["logView", "updateCompany", "upsertCatalogItem", "setPermissions", "saveTemplate"]);
+
+export function runAction(user: SessionUser, company: CompanyContext, name: string, rawArgs: unknown, ip: string | null, internal = false): Promise<ActionOutcome> {
   return serialize(async () => {
     const spec = Object.prototype.hasOwnProperty.call(ACTIONS, name) ? ACTIONS[name] : undefined;
-    if (!spec) throw new HttpError(404, "Operación no disponible");
+    if (!spec || (spec.internal && !internal)) throw new HttpError(404, "Operación no disponible");
     if (!canAccessCompany(user, company)) throw new HttpError(403, "No tienes acceso a esta empresa");
     if (spec.adminOnly && user.role !== "Administrador") throw new HttpError(403, "Sólo un administrador puede realizar esta operación");
 
-    const parsed = spec.args.safeParse(sanitize(rawArgs, 0, name === "upsertCatalogItem"));
+    const parsed = spec.args.safeParse(sanitize(rawArgs, 0, name === "upsertCatalogItem" || name === "saveTemplate"));
     if (!parsed.success) throw new HttpError(400, "Datos inválidos: " + parsed.error.issues.map((i) => `${i.path.join(".")} ${i.message}`).join("; "));
     const args = parsed.data as unknown[];
 
@@ -133,7 +149,7 @@ export function runAction(user: SessionUser, company: CompanyContext, name: stri
     const before = await getState();
     if (!hasPermission(before, user.role, spec.module, spec.perm)) throw new HttpError(403, `Tu rol (${user.role}) no permite esta operación en ${spec.module}`);
 
-    if (name !== "logView" && name !== "updateCompany" && name !== "upsertCatalogItem" && name !== "setPermissions") {
+    if (!GLOBAL_ACTIONS.has(name)) {
       if (company === "consolidado") throw new HttpError(409, "La vista consolidada es sólo de consulta. Selecciona APSARA o ASHIR para operar.");
       const bad = foreignRef(before, company, args);
       if (bad) throw new HttpError(403, `El registro indicado (${bad}) no pertenece a la empresa activa`);
@@ -152,6 +168,7 @@ export function runAction(user: SessionUser, company: CompanyContext, name: stri
       },
       () => company,
       () => user.name,
+      () => user.id,
     );
     const fn = (actions as unknown as Record<string, (...a: unknown[]) => unknown>)[name];
     const result = fn(...args) as WriteResult | string | null;

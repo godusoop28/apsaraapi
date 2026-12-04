@@ -45,6 +45,7 @@ export async function loadState(): Promise<DemoState> {
   st.cashOpening ??= { apsara: 0, ashir: 0 };
   st.cashOpeningCents = st.cashOpening.apsara + st.cashOpening.ashir;
   st.seq ??= { apsara: emptySeq(), ashir: emptySeq(), audit: 0, ids: 0 };
+  st.templates ??= [];
   return st;
 }
 

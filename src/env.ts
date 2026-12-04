@@ -9,6 +9,8 @@ const schema = z.object({
   SESSION_ABSOLUTE_HOURS: z.coerce.number().int().min(1).max(72).default(12),
   /** Desactiva SSL sólo para un Postgres local. */
   DATABASE_SSL: z.enum(["true", "false"]).optional(),
+  /** Solicitud externa de préstamo (pendiente de confirmación del cliente). Apagada por defecto. */
+  FEATURE_EXTERNAL_APPLICATIONS: z.enum(["true", "false"]).default("false"),
 });
 
 const parsed = schema.safeParse(process.env);

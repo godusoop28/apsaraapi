@@ -45,13 +45,33 @@ const guaranteeFields = z.object({
   photos: z.number().int().min(0).max(1000).optional(),
   vehicle: bounded.optional(),
   notes: str(2000),
+  insurance: z.object({ policy: str(100), insurer: str(200), startDate: isoDate.optional(), expiresAt: isoDate.optional(), notes: optStr(1000) }).optional(),
+  gps: z.object({ provider: str(200), device: str(200), startDate: isoDate.optional(), expiresAt: isoDate.optional(), notes: optStr(1000) }).optional(),
 });
+
+const csvMapping = z.object({
+  delimiter: z.enum([",", ";", "\t", "|"]),
+  dateFormat: z.enum(["DD/MM/AAAA", "AAAA-MM-DD", "MM/DD/AAAA", "DD-MM-AAAA"]),
+  headerRow: z.boolean(),
+  date: z.number().int().min(-1).max(100),
+  concept: z.number().int().min(-1).max(100),
+  reference: z.number().int().min(-1).max(100),
+  deposit: z.number().int().min(-1).max(100),
+  withdrawal: z.number().int().min(-1).max(100),
+  amount: z.number().int().min(-1).max(100),
+  balance: z.number().int().min(-1).max(100),
+  decimalComma: z.boolean(),
+});
+const templateType = z.enum(["solicitud-prestamo", "contrato-prestamo", "caratula", "pagare", "contrato-inversion", "addendum-inversion"]);
+const signedCents = z.number().int().min(-1e13).max(1e13);
 
 export interface ActionSpec {
   module: string;
   perm: PermissionAction;
   args: z.ZodTypeAny;
   adminOnly?: boolean;
+  /** Sólo invocable desde rutas internas de la API (no desde /actions). */
+  internal?: boolean;
 }
 
 export const ACTIONS: Record<string, ActionSpec> = {
@@ -67,7 +87,7 @@ export const ACTIONS: Record<string, ActionSpec> = {
         accountId: optStr(80),
         reference: optStr(200),
         invoice: optStr(100),
-        movementType: z.enum(["Cobro de cuota", "Abono a capital", "Pago de conceptos"]).optional(),
+        movementType: z.enum(["Cobro de cuota", "Abono a capital", "Pago de conceptos", "Recuperación de gastos"]).optional(),
         allocations: z.array(allocation).max(500),
         extras: z.array(extra).max(50),
         notes: str(2000),
@@ -139,6 +159,9 @@ export const ACTIONS: Record<string, ActionSpec> = {
           defaultPaymentMethod: method,
           configurationStatus: z.enum(["demo", "pending-validation"]),
           notes: str(2000),
+          // Sólo rutas locales servidas por el front (/branding/...): no se aceptan URLs externas.
+          logoUrl: z.string().max(200).regex(/^(\/branding\/[A-Za-z0-9._-]+\.(png|svg|jpg|jpeg|webp))?$/, "Ruta de logotipo inválida"),
+          alertDays: z.array(z.number().int().min(1).max(120)).min(1).max(6),
         })
         .partial()
         .strict(),
@@ -162,6 +185,116 @@ export const ACTIONS: Record<string, ActionSpec> = {
   },
   setPermissions: { module: "Usuarios y permisos", perm: "administrar", adminOnly: true, args: z.tuple([z.record(z.string(), z.record(z.string(), z.record(z.string(), z.boolean())))]) },
   logView: { module: "", perm: "consultar", args: z.tuple([str(80), str(200), str(500)]) },
+
+  // ---- Gastos y gestiones ----
+  registerExpense: {
+    module: "Gastos y gestiones",
+    perm: "registrar",
+    args: z.tuple([
+      z.object({
+        creditId: id,
+        concept: str(200).min(1),
+        kind: z.enum(["gastos", "gps", "seguro"]),
+        date: isoDate,
+        description: str(1000),
+        notes: str(2000),
+        amountCents: cents.min(1),
+        vatCents: cents.optional(),
+        outflow: z.object({ method, accountId: optStr(80), reference: optStr(200) }).optional(),
+        attachmentId: optStr(80),
+      }),
+    ]),
+  },
+  cancelExpense: { module: "Gastos y gestiones", perm: "cancelar", args: z.tuple([id, str(1000).min(3)]) },
+
+  // ---- Tesorería ----
+  addLedgerMovement: {
+    module: "Tesorería",
+    perm: "registrar",
+    args: z.tuple([
+      z.object({
+        type: z.enum(["deposito", "retiro"]),
+        accountId: id,
+        date: isoDate,
+        concept: str(300).min(1),
+        party: str(300),
+        reference: str(200),
+        amountCents: cents.min(1),
+        category: z.enum(["operativo", "administrativo", "gasto-recuperable"]),
+        method: z.enum(["efectivo", "transferencia", "otro"]),
+      }),
+    ]),
+  },
+  cancelLedgerMovement: { module: "Tesorería", perm: "cancelar", args: z.tuple([id, str(1000).min(3)]) },
+
+  // ---- Conciliación bancaria ----
+  importBankStatement: {
+    module: "Conciliación bancaria",
+    perm: "registrar",
+    args: z.tuple([
+      z.object({
+        accountId: id,
+        fileName: str(200),
+        fileHash: z.string().regex(/^[a-f0-9]{64}$/),
+        mapping: csvMapping,
+        invalid: z.number().int().min(0).max(100_000),
+        lines: z
+          .array(z.object({ date: isoDate, concept: str(300), reference: str(120), depositCents: cents, withdrawalCents: cents, balanceCents: signedCents.optional() }))
+          .min(1)
+          .max(5000),
+      }),
+    ]),
+  },
+  confirmMatch: { module: "Conciliación bancaria", perm: "registrar", args: z.tuple([id, z.object({ type: z.enum(["collection", "investmentMovement", "ledger", "cash", "expense"]), id }), optStr(500)]) },
+  unmatchLine: { module: "Conciliación bancaria", perm: "registrar", args: z.tuple([id, str(500)]) },
+  classifyLine: { module: "Conciliación bancaria", perm: "registrar", args: z.tuple([id, z.object({ status: z.enum(["Pendiente", "No identificado", "Requiere revisión"]), classification: str(120), notes: str(500) })]) },
+  closeReconciliation: { module: "Conciliación bancaria", perm: "autorizar", args: z.tuple([z.object({ accountId: id, periodFrom: isoDate, periodTo: isoDate, notes: str(2000) })]) },
+
+  // ---- Documentos ----
+  setClientDocStatus: { module: "Documentos", perm: "editar", args: z.tuple([id, id, z.enum(["Pendiente", "En revisión", "No aplica"]), str(1000)]) },
+  generateDocument: {
+    module: "Documentos",
+    perm: "crear",
+    args: z.tuple([z.object({ sourceType: z.enum(["credit", "investment"]), sourceId: id, type: templateType, addendum: z.object({ reason: str(1000), effectiveDate: isoDate, changes: str(4000) }).optional() })]),
+  },
+  cancelGeneratedDoc: { module: "Documentos", perm: "cancelar", args: z.tuple([id, str(1000).min(3)]) },
+  saveTemplate: {
+    module: "Plantillas",
+    perm: "administrar",
+    args: z.tuple([
+      z.object({
+        type: templateType,
+        companyId: z.enum(["apsara", "ashir", "ambas"]),
+        title: str(200).min(1),
+        body: str(60_000).min(1),
+        requiredFields: z.array(z.string().regex(/^[a-z0-9_]{1,40}$/)).max(80),
+        status: z.enum(["Borrador", "Oficial"]),
+      }),
+    ]),
+  },
+
+  // ---- Archivos: sólo desde la ruta protegida /api/files (el contenido ya fue validado) ----
+  registerFile: {
+    module: "Documentos",
+    perm: "consultar",
+    internal: true,
+    args: z.tuple([
+      z.object({
+        id: z.string().regex(/^f-[a-f0-9]{24}$/),
+        name: str(160),
+        mime: z.enum(["application/pdf", "image/png", "image/jpeg", "image/webp"]),
+        size: z.number().int().min(1).max(6 * 1024 * 1024),
+        sha256: z.string().regex(/^[a-f0-9]{64}$/),
+        entityType: z.enum(["client", "credit", "expense", "investor", "investment", "guarantee"]),
+        entityId: id,
+        docId: optStr(80),
+        replaceReason: optStr(500),
+      }),
+    ]),
+  },
+
+  // ---- Notificaciones ----
+  markNotificationsRead: { module: "Notificaciones", perm: "consultar", args: z.tuple([z.array(z.string().min(1).max(160)).min(1).max(500)]) },
 };
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);

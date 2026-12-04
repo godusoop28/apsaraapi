@@ -13,6 +13,8 @@
     "start": "node dist/server.js",
     "migrate": "tsx src/scripts/migrate.ts",
     "import": "tsx src/scripts/import.ts",
+    "import:merge": "tsx src/scripts/import-merge.ts",
+    "test": "node --import tsx --test test/*.test.ts",
     "create-admin": "tsx src/scripts/create-admin.ts",
     "sync-domain": "node tools/sync-domain.mjs",
     "typecheck": "tsc --noEmit"

@@ -20,7 +20,14 @@ export type EntityKey =
   | "cashMovements"
   | "cashCuts"
   | "documents"
-  | "drafts";
+  | "drafts"
+  | "ledgerMovements"
+  | "bankImports"
+  | "bankLines"
+  | "reconciliations"
+  | "files"
+  | "notificationReads"
+  | "generatedDocs";
 
 export interface TableDef {
   key: EntityKey;
@@ -62,8 +69,29 @@ export const TABLES: TableDef[] = [
   { key: "cashCuts", table: "cash_cuts", columns: [txt("date", "date"), money("counted_cents", "countedCents")] },
   { key: "documents", table: "documents", columns: [txt("type", "type"), txt("source_id", "sourceId")], indexes: ["source_id"] },
   { key: "drafts", table: "drafts", columns: [txt("credit_id", "creditId")] },
+  // ---- 002: tesorería, conciliación, archivos, notificaciones y documentos generados ----
+  {
+    key: "ledgerMovements",
+    table: "ledger_movements",
+    columns: [fk("account_id", "accountId", "accounts"), txt("folio", "folio"), txt("date", "date"), txt("type", "type"), money("amount_cents", "amountCents"), txt("status", "status"), txt("category", "category"), txt("source_key", "sourceKey")],
+    indexes: ["account_id", "date"],
+  },
+  { key: "bankImports", table: "bank_imports", columns: [fk("account_id", "accountId", "accounts"), txt("folio", "folio"), txt("file_hash", "fileHash")], indexes: ["account_id"] },
+  {
+    key: "bankLines",
+    table: "bank_lines",
+    columns: [fk("import_id", "importId", "bank_imports"), fk("account_id", "accountId", "accounts"), txt("date", "date"), txt("status", "status"), txt("fingerprint", "fingerprint")],
+    indexes: ["account_id", "date", "import_id"],
+  },
+  { key: "reconciliations", table: "bank_reconciliations", columns: [fk("account_id", "accountId", "accounts"), txt("folio", "folio"), txt("period_from", "periodFrom"), txt("period_to", "periodTo")], indexes: ["account_id"] },
+  { key: "files", table: "stored_files", columns: [txt("entity_type", "entityType"), txt("entity_id", "entityId"), txt("sha256", "sha256"), txt("status", "status")], indexes: ["entity_id"] },
+  { key: "notificationReads", table: "notification_reads", columns: [txt("user_id", "userId"), txt("key", "key")], indexes: ["user_id"] },
+  { key: "generatedDocs", table: "generated_docs", columns: [txt("folio", "folio"), txt("type", "type"), txt("source_id", "sourceId"), txt("status", "status")], indexes: ["source_id"] },
 ];
 
+/** Tablas agregadas por la migración 002 (instalaciones existentes). */
+export const TABLES_002: EntityKey[] = ["ledgerMovements", "bankImports", "bankLines", "reconciliations", "files", "notificationReads", "generatedDocs"];
+
 /** Metadatos globales del estado (una fila por clave en app_meta). */
-export const META_KEYS = ["companies", "permissions", "catalogs", "seq", "cashOpening"] as const satisfies readonly (keyof DemoState)[];
+export const META_KEYS = ["companies", "permissions", "catalogs", "seq", "cashOpening", "templates"] as const satisfies readonly (keyof DemoState)[];
 export type MetaKey = (typeof META_KEYS)[number];

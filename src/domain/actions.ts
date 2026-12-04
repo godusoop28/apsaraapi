@@ -1,9 +1,25 @@
 import { addMonths, CUTOFF, money, nowStamp, nowTime } from "./format";
+import { isExpenseKind } from "./finance";
+import { bankFingerprint } from "./recon";
 import { buildSchedule } from "./schedule";
-import { collectionTotal } from "./selectors";
+import { balanceOf, collectionTotal } from "./selectors";
+import { defaultTemplates, missingFields, pickTemplate, templateData, TEMPLATE_LABEL } from "./templates";
 import type {
   Allocation,
   AuditEvent,
+  BankImport,
+  BankLine,
+  CashCategory,
+  ConceptKind,
+  CsvMapping,
+  DocTemplate,
+  FileEntity,
+  GeneratedDoc,
+  Installment,
+  LedgerMovement,
+  ReconMatchType,
+  StoredFile,
+  TemplateType,
   CashMovement,
   CatalogItem,
   CatalogName,
@@ -36,16 +52,23 @@ export type WriteResult = { ok: true; id: string } | { ok: false; reason: string
 const pad = (n: number, w = 4) => String(n).padStart(w, "0");
 const IDP: Record<CompanyId, string> = { apsara: "", ashir: "s" };
 const fmt = (c: number) => money(c);
+/** Plantillas incluidas (borradores) más las versiones guardadas en el sistema. */
+export const allTemplates = (s: Pick<DemoState, "templates">): DocTemplate[] => [...defaultTemplates(), ...(s.templates ?? [])];
 
-export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getCompany: () => CompanyContext, getActor: () => string = () => "Sistema") {
+export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getCompany: () => CompanyContext, getActor: () => string = () => "Sistema", getUserId: () => string = () => "anon") {
   const actor = () => getActor();
+  /** Secuencias agregadas después del esquema original (pueden no existir en datos migrados). */
+  const bumpX = (s: DemoState, cid: CompanyId, k: "expense" | "ledger" | "bankImport" | "recon" | "file" | "doc") => {
+    const n = (s.seq[cid][k] ?? 0) + 1;
+    return { n, seq: { ...s.seq, [cid]: { ...s.seq[cid], [k]: n } } as DemoState["seq"] };
+  };
   const prefix = (s: DemoState, cid: CompanyId) => s.companies.find((c) => c.id === cid)!.folioPrefix;
   const audit = (s: DemoState, e: Omit<AuditEvent, "id" | "at" | "actor"> & { at?: string; actor?: string }): DemoState => {
     const n = s.seq.audit + 1;
     return { ...s, seq: { ...s.seq, audit: n }, audit: [{ id: `ev${n}`, at: e.at ?? nowStamp(), actor: e.actor ?? actor(), ...e }, ...s.audit] };
   };
   const bump = (s: DemoState, cid: CompanyId, k: keyof DemoState["seq"]["apsara"]) => {
-    const n = s.seq[cid][k] + 1;
+    const n = (s.seq[cid][k] ?? 0) + 1;
     return { n, seq: { ...s.seq, [cid]: { ...s.seq[cid], [k]: n } } as DemoState["seq"] };
   };
   const addCash = (s: DemoState, c: Omit<CashMovement, "id" | "folio">): DemoState => {
@@ -104,6 +127,19 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         if (input.allocations.some((a) => a.toBalanceCents < 0 || a.toLateFeeCents < 0 || (a.toVatCents ?? 0) < 0)) {
           result = { ok: false, reason: "Los importes aplicados no pueden ser negativos." };
           return rejected(s, "Cobranza", "Importes negativos");
+        }
+        // Gastos y gestiones: no se recupera más del saldo pendiente ni se aplica a un gasto cancelado.
+        for (const a of input.allocations) {
+          const r = s.installments.find((x) => x.id === a.installmentId)!;
+          if (!isExpenseKind(r.kind)) continue;
+          if (r.expense?.cancelled && a.toBalanceCents > 0) {
+            result = { ok: false, reason: `El gasto ${r.expense.folio} está cancelado.` };
+            return rejected(s, "Cobranza", "Recuperación de gasto cancelado");
+          }
+          if (a.toBalanceCents > balanceOf(r)) {
+            result = { ok: false, reason: `La recuperación de ${r.concept} (${fmt(a.toBalanceCents)}) excede su saldo pendiente (${fmt(balanceOf(r))}).` };
+            return rejected(s, "Cobranza", "Recuperación mayor al saldo del gasto");
+          }
         }
         const client = s.clients.find((c) => c.id === credit.clientId)!;
         const { n, seq } = bump(s, cid, "collection");
@@ -453,6 +489,554 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         const id = `u${s.users.length + 1}`;
         return audit({ ...s, users: [...s.users, { ...u, id, createdAt: CUTOFF, lastActivity: "—" }] }, { companyId: "sistema", actor: actor(), module: "Usuarios y permisos", action: "Usuario creado", folio: u.username, detail: u.role, result: "Éxito" });
       });
+    },
+
+    /* ======================= Gastos y gestiones ======================= */
+
+    /**
+     * Registra un gasto o gestión recuperable del acreditado. Se guarda como partida del crédito
+     * (igual que los GTOS… de DetalleDocumentos en Access): no genera interés ni moratorio y no altera el capital.
+     * Si la empresa pagó el gasto, se registra la salida real (caja o cuenta) UNA sola vez, vinculada al gasto.
+     */
+    registerExpense(v: {
+      creditId: string;
+      concept: string;
+      kind: Extract<ConceptKind, "gastos" | "gps" | "seguro">;
+      date: string;
+      description: string;
+      notes: string;
+      amountCents: number;
+      vatCents?: number;
+      outflow?: { method: PaymentMethod; accountId?: string; reference?: string };
+      attachmentId?: string;
+    }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s0) => {
+        let s = s0;
+        const credit = s.credits.find((c) => c.id === v.creditId);
+        if (!credit) {
+          result = { ok: false, reason: "Crédito inexistente" };
+          return s;
+        }
+        const cid = credit.companyId;
+        const g = guard(cid);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Gastos y gestiones", g);
+        }
+        if (!(v.amountCents > 0)) {
+          result = { ok: false, reason: "El importe debe ser mayor a cero." };
+          return s;
+        }
+        if (credit.closedStatus) {
+          result = { ok: false, reason: `El crédito ${credit.key} está ${credit.closedStatus.toLowerCase()}; no admite cargos nuevos.` };
+          return rejected(s, "Gastos y gestiones", "Gasto sobre crédito cerrado");
+        }
+        if (v.outflow?.accountId && !s.accounts.some((a) => a.id === v.outflow!.accountId && a.companyId === cid)) {
+          result = { ok: false, reason: "La cuenta de salida no pertenece a la empresa del crédito." };
+          return rejected(s, "Gastos y gestiones", "Cuenta de otra empresa");
+        }
+        const client = s.clients.find((c) => c.id === credit.clientId);
+        const a = bumpX(s, cid, "expense");
+        s = { ...s, seq: a.seq };
+        const folio = `${prefix(s, cid)}-GG-${pad(a.n)}`;
+        const id = `${IDP[cid]}gg${pad(a.n)}`;
+        const n = s.installments.filter((r) => r.creditId === credit.id).reduce((x, r) => Math.max(x, r.n), 0) + 1;
+        const outflow: NonNullable<Installment["expense"]>["outflow"] = v.outflow ? { method: v.outflow.method, accountId: v.outflow.accountId, reference: v.outflow.reference } : undefined;
+        if (outflow?.method === "efectivo") {
+          const before = s.cashMovements.length;
+          s = addCash(s, { companyId: cid, date: v.date, time: nowTime(), direction: "salida", origin: "Gasto", concept: `${v.concept} · ${credit.key}`, party: client?.name ?? "", reference: folio, sourceType: "expense", sourceId: id, amountCents: v.amountCents + (v.vatCents ?? 0), operator: actor(), category: "gasto-recuperable" });
+          if (s.cashMovements.length > before) outflow.cashMovementId = s.cashMovements[s.cashMovements.length - 1].id;
+        } else if (outflow?.method === "transferencia" && outflow.accountId) {
+          const l = bumpX(s, cid, "ledger");
+          s = { ...s, seq: l.seq };
+          const lm: LedgerMovement = { id: `${IDP[cid]}lm${pad(l.n, 5)}`, companyId: cid, folio: `${prefix(s, cid)}-MV-${l.n}`, date: v.date, time: nowTime(), type: "retiro", accountId: outflow.accountId, method: "transferencia", reference: outflow.reference ?? folio, amountCents: v.amountCents + (v.vatCents ?? 0), concept: `${v.concept} · ${credit.key}`, party: client?.name ?? "", sourceKey: credit.key, status: "Emitido", category: "gasto-recuperable", sourceType: "expense", sourceId: id, operator: actor(), origin: "sistema" };
+          s = { ...s, ledgerMovements: [...(s.ledgerMovements ?? []), lm] };
+          outflow.ledgerMovementId = lm.id;
+        }
+        const row: Installment = {
+          id,
+          companyId: cid,
+          creditId: credit.id,
+          docId: folio,
+          n,
+          concept: v.concept,
+          kind: v.kind,
+          dueDate: v.date,
+          originalCents: v.amountCents,
+          paidCents: 0,
+          lateFeeCents: 0,
+          lateFeePaidCents: 0,
+          vatCents: v.vatCents ?? 0,
+          vatPaidCents: 0,
+          expense: { folio, date: v.date, description: v.description, notes: v.notes, createdBy: actor(), createdAt: nowStamp(), origin: "sistema", outflow, attachmentId: v.attachmentId },
+        };
+        s = { ...s, installments: [...s.installments, row] };
+        result = { ok: true, id };
+        return audit(s, { companyId: cid, module: "Gastos y gestiones", action: "Gasto registrado", folio, detail: `${credit.key} · ${v.concept} · ${fmt(v.amountCents)}`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /** Cancelación autorizada: el registro se conserva, deja de sumar al adeudo y se compensa su salida. */
+    cancelExpense(id: string, reason: string): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s0) => {
+        let s = s0;
+        const r = s.installments.find((x) => x.id === id);
+        if (!r || !isExpenseKind(r.kind)) {
+          result = { ok: false, reason: "Gasto inexistente" };
+          return s;
+        }
+        const g = guard(r.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Gastos y gestiones", g);
+        }
+        if (r.expense?.cancelled) {
+          result = { ok: false, reason: "El gasto ya está cancelado." };
+          return s;
+        }
+        if (r.paidCents > 0 || (r.vatPaidCents ?? 0) > 0) {
+          result = { ok: false, reason: "El gasto tiene recuperaciones registradas. Revierte primero los cobros correspondientes." };
+          return rejected(s, "Gastos y gestiones", "Cancelación de gasto con recuperaciones");
+        }
+        if (!reason.trim()) {
+          result = { ok: false, reason: "Indica el motivo de la cancelación." };
+          return s;
+        }
+        const folio = r.expense?.folio ?? r.docId ?? r.id;
+        const o = r.expense?.outflow;
+        if (o?.ledgerMovementId) s = { ...s, ledgerMovements: (s.ledgerMovements ?? []).map((l) => (l.id === o.ledgerMovementId ? { ...l, status: "Cancelado" as const, cancelled: { at: nowStamp(), by: actor(), reason } } : l)) };
+        if (o?.cashMovementId) {
+          const cm = s.cashMovements.find((c) => c.id === o.cashMovementId);
+          if (cm) s = addCash(s, { companyId: r.companyId, date: CUTOFF, time: nowTime(), direction: "entrada", origin: "Ajuste", concept: `Cancelación de ${folio}`, party: cm.party, reference: `${folio}-C`, sourceType: "expense", sourceId: r.id, amountCents: cm.amountCents, operator: actor(), category: "gasto-recuperable" });
+        }
+        const base = r.expense ?? { folio, date: r.dueDate, description: "", notes: "", createdBy: "Sistema Access", createdAt: "", origin: "access" as const };
+        s = { ...s, installments: s.installments.map((x) => (x.id === id ? { ...x, expense: { ...base, cancelled: { at: nowStamp(), by: actor(), reason } } } : x)) };
+        result = { ok: true, id };
+        return audit(s, { companyId: r.companyId, module: "Gastos y gestiones", action: "Gasto cancelado", folio, detail: reason, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /* ======================= Tesorería: libro de movimientos ======================= */
+
+    addLedgerMovement(v: { type: "deposito" | "retiro"; accountId: string; date: string; concept: string; party: string; reference: string; amountCents: number; category: CashCategory; method: PaymentMethod | "otro" }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s0) => {
+        let s = s0;
+        const acc = s.accounts.find((a) => a.id === v.accountId);
+        if (!acc) {
+          result = { ok: false, reason: "Cuenta inexistente" };
+          return s;
+        }
+        const g = guard(acc.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Tesorería", g);
+        }
+        if (!(v.amountCents > 0) || !v.concept.trim()) {
+          result = { ok: false, reason: "Captura concepto e importe mayor a cero." };
+          return s;
+        }
+        const cid = acc.companyId;
+        const l = bumpX(s, cid, "ledger");
+        s = { ...s, seq: l.seq };
+        const id = `${IDP[cid]}lm${pad(l.n, 5)}`;
+        const folio = `${prefix(s, cid)}-MV-${l.n}`;
+        s = { ...s, ledgerMovements: [...(s.ledgerMovements ?? []), { id, companyId: cid, folio, date: v.date, time: nowTime(), type: v.type, accountId: v.accountId, method: v.method, reference: v.reference, amountCents: v.amountCents, concept: v.concept, party: v.party, status: "Emitido", category: v.category, sourceType: "manual", operator: actor(), origin: "sistema" }] };
+        result = { ok: true, id };
+        return audit(s, { companyId: cid, module: "Tesorería", action: v.type === "deposito" ? "Depósito registrado" : "Retiro registrado", folio, detail: `${acc.alias} · ${v.concept} · ${fmt(v.amountCents)}`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    cancelLedgerMovement(id: string, reason: string): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s) => {
+        const l = (s.ledgerMovements ?? []).find((x) => x.id === id);
+        if (!l || l.status !== "Emitido") {
+          result = { ok: false, reason: "Sólo se cancelan movimientos emitidos." };
+          return s;
+        }
+        const g = guard(l.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Tesorería", g);
+        }
+        if (l.sourceType === "expense") {
+          result = { ok: false, reason: "Este movimiento pertenece a un gasto recuperable: cancélalo desde Gastos y gestiones." };
+          return s;
+        }
+        if ((s.bankLines ?? []).some((b) => b.match?.type === "ledger" && b.match.id === id)) {
+          result = { ok: false, reason: "El movimiento está conciliado con el banco. Deshaz la conciliación primero." };
+          return s;
+        }
+        result = { ok: true, id };
+        const ns = { ...s, ledgerMovements: s.ledgerMovements.map((x) => (x.id === id ? { ...x, status: "Cancelado" as const, cancelled: { at: nowStamp(), by: actor(), reason } } : x)) };
+        return audit(ns, { companyId: l.companyId, module: "Tesorería", action: "Movimiento cancelado", folio: l.folio, detail: reason, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /* ======================= Conciliación bancaria ======================= */
+
+    /**
+     * Confirma la importación ya interpretada (la vista previa se hace en el navegador). La operación es atómica:
+     * se recalculan las huellas y se descartan duplicados contra todo lo importado antes en la misma cuenta.
+     */
+    importBankStatement(v: { accountId: string; fileName: string; fileHash: string; mapping: CsvMapping; invalid: number; lines: { date: string; concept: string; reference: string; depositCents: number; withdrawalCents: number; balanceCents?: number }[] }): WriteResult & { imported?: number; duplicates?: number } {
+      let result: WriteResult & { imported?: number; duplicates?: number } = { ok: false, reason: "" };
+      set((s0) => {
+        let s = s0;
+        const acc = s.accounts.find((a) => a.id === v.accountId);
+        if (!acc) {
+          result = { ok: false, reason: "Cuenta inexistente" };
+          return s;
+        }
+        const g = guard(acc.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Conciliación bancaria", g);
+        }
+        const cid = acc.companyId;
+        const existing = new Set((s.bankLines ?? []).filter((l) => l.accountId === acc.id).map((l) => l.fingerprint));
+        if ((s.bankImports ?? []).some((b) => b.accountId === acc.id && b.fileHash === v.fileHash)) {
+          result = { ok: false, reason: "Este archivo ya fue importado en la cuenta seleccionada." };
+          return rejected(s, "Conciliación bancaria", "Archivo duplicado");
+        }
+        const valid = v.lines.filter((l) => /^\d{4}-\d{2}-\d{2}$/.test(l.date) && (l.depositCents > 0) !== (l.withdrawalCents > 0) && l.depositCents >= 0 && l.withdrawalCents >= 0);
+        if (!valid.length) {
+          result = { ok: false, reason: "El archivo no tiene movimientos válidos para importar." };
+          return s;
+        }
+        const a = bumpX(s, cid, "bankImport");
+        s = { ...s, seq: a.seq };
+        const importId = `${IDP[cid]}bi${pad(a.n)}`;
+        const seen = new Map<string, number>();
+        const lines: BankLine[] = [];
+        let dup = 0;
+        valid.forEach((l, i) => {
+          const base = bankFingerprint(acc.id, l);
+          const occ = seen.get(base) ?? 0;
+          seen.set(base, occ + 1);
+          const fp = bankFingerprint(acc.id, l, occ);
+          if (existing.has(fp)) {
+            dup++;
+            return;
+          }
+          lines.push({ id: `${importId}-${pad(i + 1)}`, companyId: cid, importId, accountId: acc.id, date: l.date, concept: l.concept.slice(0, 300), reference: l.reference.slice(0, 120), depositCents: l.depositCents, withdrawalCents: l.withdrawalCents, balanceCents: l.balanceCents, fingerprint: fp, status: "Pendiente" });
+        });
+        const dates = valid.map((l) => l.date).sort();
+        const imp: BankImport = { id: importId, companyId: cid, folio: `${prefix(s, cid)}-EB-${a.n}`, accountId: acc.id, fileName: v.fileName.slice(0, 160), fileHash: v.fileHash, importedAt: nowStamp(), importedBy: actor(), periodFrom: dates[0], periodTo: dates[dates.length - 1], rows: v.lines.length + v.invalid, valid: lines.length, invalid: v.invalid + (v.lines.length - valid.length), duplicates: dup, mapping: v.mapping };
+        s = { ...s, bankImports: [...(s.bankImports ?? []), imp], bankLines: [...(s.bankLines ?? []), ...lines] };
+        result = { ok: true, id: importId, imported: lines.length, duplicates: dup };
+        return audit(s, { companyId: cid, module: "Conciliación bancaria", action: "Estado de cuenta importado", folio: imp.folio, detail: `${acc.alias} · ${lines.length} movimientos · ${dup} duplicados omitidos`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /** Confirmación manual: nunca se concilia automáticamente. */
+    confirmMatch(lineId: string, target: { type: ReconMatchType; id: string }, note?: string): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s) => {
+        const line = (s.bankLines ?? []).find((l) => l.id === lineId);
+        if (!line) {
+          result = { ok: false, reason: "Movimiento bancario inexistente" };
+          return s;
+        }
+        const g = guard(line.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Conciliación bancaria", g);
+        }
+        if ((s.bankLines ?? []).some((l) => l.id !== lineId && l.match?.type === target.type && l.match.id === target.id)) {
+          result = { ok: false, reason: "Ese movimiento del sistema ya está conciliado con otra línea del banco." };
+          return s;
+        }
+        let label = "";
+        let amount = 0;
+        let ok = false;
+        if (target.type === "collection") {
+          const c = s.collections.find((x) => x.id === target.id && x.companyId === line.companyId && x.accountId === line.accountId && x.status === "Emitido");
+          if (c) [ok, amount, label] = [true, collectionTotal(c), `Cobro ${c.folio}`];
+        } else if (target.type === "investmentMovement") {
+          const m = s.investmentMovements.find((x) => x.id === target.id && x.companyId === line.companyId && x.accountId === line.accountId && x.status === "Emitido");
+          if (m) [ok, amount, label] = [true, m.amountCents, `${m.type} ${m.folio}`];
+        } else if (target.type === "ledger") {
+          const m = (s.ledgerMovements ?? []).find((x) => x.id === target.id && x.companyId === line.companyId && x.accountId === line.accountId && x.status === "Emitido");
+          if (m) [ok, amount, label] = [true, m.amountCents, `${m.folio} · ${m.concept}`];
+        }
+        if (!ok) {
+          result = { ok: false, reason: "El movimiento del sistema no existe, está cancelado o pertenece a otra cuenta." };
+          return rejected(s, "Conciliación bancaria", "Coincidencia inválida");
+        }
+        const bankAmount = line.depositCents || line.withdrawalCents;
+        const status = amount === bankAmount ? ("Conciliado" as const) : ("Diferencia detectada" as const);
+        result = { ok: true, id: lineId };
+        const ns = { ...s, bankLines: s.bankLines.map((l) => (l.id === lineId ? { ...l, status, notes: note ?? l.notes, match: { type: target.type, id: target.id, label, amountCents: amount, confirmedBy: actor(), confirmedAt: nowStamp() } } : l)) };
+        return audit(ns, { companyId: line.companyId, module: "Conciliación bancaria", action: status === "Conciliado" ? "Coincidencia confirmada" : "Coincidencia con diferencia", folio: lineId, detail: `${label} · banco ${fmt(bankAmount)} · sistema ${fmt(amount)}`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    unmatchLine(lineId: string, reason: string): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s) => {
+        const line = (s.bankLines ?? []).find((l) => l.id === lineId);
+        if (!line?.match) {
+          result = { ok: false, reason: "La línea no está conciliada." };
+          return s;
+        }
+        const g = guard(line.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Conciliación bancaria", g);
+        }
+        result = { ok: true, id: lineId };
+        const ns = { ...s, bankLines: s.bankLines.map((l) => (l.id === lineId ? { ...l, status: "Pendiente" as const, match: undefined, notes: reason ? `${l.notes ? `${l.notes} · ` : ""}Conciliación deshecha: ${reason}` : l.notes } : l)) };
+        return audit(ns, { companyId: line.companyId, module: "Conciliación bancaria", action: "Conciliación deshecha", folio: lineId, detail: `${line.match.label} · ${reason || "Sin motivo"}`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /** Clasifica una línea sin coincidencia. No crea cobros ni movimientos automáticamente. */
+    classifyLine(lineId: string, v: { status: "Pendiente" | "No identificado" | "Requiere revisión"; classification: string; notes: string }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s) => {
+        const line = (s.bankLines ?? []).find((l) => l.id === lineId);
+        if (!line) {
+          result = { ok: false, reason: "Movimiento bancario inexistente" };
+          return s;
+        }
+        const g = guard(line.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Conciliación bancaria", g);
+        }
+        if (line.match) {
+          result = { ok: false, reason: "La línea está conciliada. Deshaz la conciliación para clasificarla." };
+          return s;
+        }
+        result = { ok: true, id: lineId };
+        const ns = { ...s, bankLines: s.bankLines.map((l) => (l.id === lineId ? { ...l, status: v.status, classification: v.classification.slice(0, 120), notes: v.notes.slice(0, 500) } : l)) };
+        return audit(ns, { companyId: line.companyId, module: "Conciliación bancaria", action: "Línea clasificada", folio: lineId, detail: `${v.status} · ${v.classification}`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    closeReconciliation(v: { accountId: string; periodFrom: string; periodTo: string; notes: string }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s0) => {
+        let s = s0;
+        const acc = s.accounts.find((a) => a.id === v.accountId);
+        if (!acc) {
+          result = { ok: false, reason: "Cuenta inexistente" };
+          return s;
+        }
+        const g = guard(acc.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Conciliación bancaria", g);
+        }
+        const lines = (s.bankLines ?? []).filter((l) => l.accountId === acc.id && l.date >= v.periodFrom && l.date <= v.periodTo);
+        if (!lines.length) {
+          result = { ok: false, reason: "No hay movimientos bancarios importados en ese periodo." };
+          return s;
+        }
+        const cid = acc.companyId;
+        const a = bumpX(s, cid, "recon");
+        s = { ...s, seq: a.seq };
+        const id = `${IDP[cid]}rc${pad(a.n)}`;
+        const folio = `${prefix(s, cid)}-CB-CONC-${a.n}`;
+        const reconciled = lines.filter((l) => l.status === "Conciliado").length;
+        const difference = lines.filter((l) => l.status === "Diferencia detectada" && l.match).reduce((x, l) => x + ((l.depositCents || l.withdrawalCents) - (l.match?.amountCents ?? 0)), 0);
+        s = { ...s, reconciliations: [...(s.reconciliations ?? []), { id, companyId: cid, folio, accountId: acc.id, periodFrom: v.periodFrom, periodTo: v.periodTo, closedAt: nowStamp(), closedBy: actor(), lines: lines.length, reconciled, pending: lines.length - reconciled, depositsCents: lines.reduce((x, l) => x + l.depositCents, 0), withdrawalsCents: lines.reduce((x, l) => x + l.withdrawalCents, 0), differenceCents: difference, notes: v.notes }] };
+        result = { ok: true, id };
+        return audit(s, { companyId: cid, module: "Conciliación bancaria", action: "Conciliación registrada", folio, detail: `${acc.alias} · ${reconciled}/${lines.length} conciliados`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /* ======================= Archivos y checklist documental ======================= */
+
+    /**
+     * Registra el archivo que la API ya guardó y validó (tamaño, tipo real, huella). No se invoca
+     * directamente desde el navegador: sólo desde la ruta protegida de carga de archivos.
+     */
+    registerFile(f: { id: string; name: string; mime: string; size: number; sha256: string; entityType: FileEntity; entityId: string; docId?: string; replaceReason?: string }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s0) => {
+        let s = s0;
+        const owner =
+          f.entityType === "client" ? s.clients.find((c) => c.id === f.entityId) :
+          f.entityType === "credit" ? s.credits.find((c) => c.id === f.entityId) :
+          f.entityType === "expense" ? s.installments.find((c) => c.id === f.entityId) :
+          f.entityType === "investor" ? s.investors.find((c) => c.id === f.entityId) :
+          f.entityType === "investment" ? s.investments.find((c) => c.id === f.entityId) :
+          s.guarantees.find((c) => c.id === f.entityId);
+        if (!owner) {
+          result = { ok: false, reason: "El expediente al que se adjunta no existe." };
+          return s;
+        }
+        const g = guard(owner.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Documentos", g);
+        }
+        const cid = owner.companyId;
+        const previous = (s.files ?? []).filter((x) => x.entityType === f.entityType && x.entityId === f.entityId && x.status === "Vigente" && (f.docId ? x.docId === f.docId : f.entityType === "expense"));
+        if (previous.length && !f.replaceReason?.trim()) {
+          result = { ok: false, reason: "Ya existe un archivo vigente: indica el motivo del reemplazo." };
+          return s;
+        }
+        const file: StoredFile = { id: f.id, companyId: cid, name: f.name.slice(0, 160), mime: f.mime, size: f.size, sha256: f.sha256, uploadedAt: nowStamp(), uploadedBy: actor(), entityType: f.entityType, entityId: f.entityId, docId: f.docId, status: "Vigente" };
+        s = { ...s, files: [...(s.files ?? []).map((x) => (previous.includes(x) ? { ...x, status: "Reemplazado" as const, replacedReason: f.replaceReason } : x)), file] };
+        if (f.entityType === "client" && f.docId) {
+          s = { ...s, clients: s.clients.map((c) => (c.id === f.entityId ? { ...c, documents: c.documents.map((d) => (d.id === f.docId ? { ...d, status: "Disponible" as const, updatedAt: CUTOFF, fileId: file.id, uploadedBy: actor() } : d)) } : c)) };
+        }
+        if (f.entityType === "expense") {
+          s = { ...s, installments: s.installments.map((r) => (r.id === f.entityId && r.expense ? { ...r, expense: { ...r.expense, attachmentId: file.id } } : r)) };
+        }
+        result = { ok: true, id: file.id };
+        return audit(s, { companyId: cid, module: "Documentos", action: previous.length ? "Archivo reemplazado" : "Archivo cargado", folio: f.docId ?? f.entityId, detail: `${file.name} · ${(f.size / 1024).toFixed(0)} KB${f.replaceReason ? ` · Motivo: ${f.replaceReason}` : ""}`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    setClientDocStatus(clientId: string, docId: string, status: "Pendiente" | "En revisión" | "No aplica", notes: string): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s) => {
+        const c = s.clients.find((x) => x.id === clientId);
+        if (!c || !c.documents.some((d) => d.id === docId)) {
+          result = { ok: false, reason: "Documento inexistente" };
+          return s;
+        }
+        const g = guard(c.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Documentos", g);
+        }
+        result = { ok: true, id: docId };
+        const ns = { ...s, clients: s.clients.map((x) => (x.id === clientId ? { ...x, documents: x.documents.map((d) => (d.id === docId ? { ...d, status, notes, updatedAt: CUTOFF, uploadedBy: actor() } : d)) } : x)) };
+        return audit(ns, { companyId: c.companyId, module: "Documentos", action: "Estatus de documento", folio: c.key, detail: `${c.documents.find((d) => d.id === docId)!.label} · ${status}`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /* ======================= Notificaciones ======================= */
+
+    markNotificationsRead(keys: string[]): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s) => {
+        const cid = getCompany();
+        if (cid === "consolidado") {
+          result = { ok: false, reason: "Selecciona una empresa para marcar notificaciones." };
+          return s;
+        }
+        const uid = getUserId();
+        const have = new Set((s.notificationReads ?? []).filter((r) => r.userId === uid).map((r) => r.key));
+        const fresh = [...new Set(keys)].filter((k) => k && !have.has(k)).slice(0, 500);
+        result = { ok: true, id: String(fresh.length) };
+        if (!fresh.length) return s;
+        const at = nowStamp();
+        return { ...s, notificationReads: [...(s.notificationReads ?? []), ...fresh.map((key) => ({ id: `nr-${uid}-${key}`.slice(0, 200), companyId: cid, userId: uid, key, readAt: at }))] };
+      });
+      return result;
+    },
+
+    /* ======================= Documentos contractuales ======================= */
+
+    generateDocument(v: { sourceType: "credit" | "investment"; sourceId: string; type: TemplateType; addendum?: { reason: string; effectiveDate: string; changes: string } }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s0) => {
+        let s = s0;
+        const src = v.sourceType === "credit" ? s.credits.find((c) => c.id === v.sourceId) : s.investments.find((i) => i.id === v.sourceId);
+        if (!src) {
+          result = { ok: false, reason: "Operación inexistente" };
+          return s;
+        }
+        const g = guard(src.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Documentos", g);
+        }
+        const tpl = pickTemplate(allTemplates(s), src.companyId, v.type);
+        if (!tpl) {
+          result = { ok: false, reason: "No hay plantilla para este documento." };
+          return s;
+        }
+        if (v.type === "addendum-inversion" && (!v.addendum?.reason.trim() || !v.addendum.changes.trim() || !v.addendum.effectiveDate)) {
+          result = { ok: false, reason: "El addendum requiere motivo, fecha efectiva y condiciones modificadas." };
+          return s;
+        }
+        const extra = v.addendum ? { addendum_motivo: v.addendum.reason, addendum_vigencia: v.addendum.effectiveDate, addendum_cambios: v.addendum.changes } : undefined;
+        const snapshot = templateData(s, v.sourceType, v.sourceId, extra);
+        const missing = missingFields(tpl, snapshot);
+        if (missing.length && tpl.status === "Oficial") {
+          result = { ok: false, reason: `Faltan datos obligatorios: ${missing.join(", ")}.` };
+          return rejected(s, "Documentos", `Documento sin datos obligatorios (${missing.length})`);
+        }
+        const cid = src.companyId;
+        const a = bumpX(s, cid, "doc");
+        s = { ...s, seq: a.seq };
+        const id = `${IDP[cid]}gd${pad(a.n)}`;
+        const folio = `${prefix(s, cid)}-DOC-${pad(a.n)}`;
+        // El addendum documenta una modificación; NO altera los términos financieros registrados de la inversión.
+        const doc: GeneratedDoc = { id, companyId: cid, folio, type: v.type, templateId: tpl.id, templateVersion: tpl.version, templateStatus: tpl.status, sourceType: v.sourceType, sourceId: v.sourceId, generatedAt: nowStamp(), generatedBy: actor(), snapshot, status: tpl.status === "Oficial" ? "Emitido" : "Prueba sin validez", addendum: v.addendum };
+        s = { ...s, generatedDocs: [...(s.generatedDocs ?? []), doc] };
+        result = { ok: true, id };
+        return audit(s, { companyId: cid, module: "Documentos", action: "Documento generado", folio, detail: `${TEMPLATE_LABEL[v.type]} · ${src.key} · plantilla ${tpl.version}${tpl.status === "Borrador" ? " (borrador sin validez)" : ""}`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    cancelGeneratedDoc(id: string, reason: string): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s) => {
+        const d = (s.generatedDocs ?? []).find((x) => x.id === id);
+        if (!d || d.status === "Cancelado") {
+          result = { ok: false, reason: "Documento inexistente o ya cancelado." };
+          return s;
+        }
+        const g = guard(d.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Documentos", g);
+        }
+        result = { ok: true, id };
+        const ns = { ...s, generatedDocs: s.generatedDocs.map((x) => (x.id === id ? { ...x, status: "Cancelado" as const } : x)) };
+        return audit(ns, { companyId: d.companyId, module: "Documentos", action: "Documento cancelado", folio: d.folio, detail: reason, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /** Cada cambio crea una versión nueva; las versiones anteriores se conservan para los documentos ya emitidos. */
+    saveTemplate(t: { type: TemplateType; companyId: CompanyId | "ambas"; title: string; body: string; requiredFields: string[]; status: "Borrador" | "Oficial" }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s) => {
+        if (getCompany() === "consolidado" && t.companyId !== "ambas") {
+          result = { ok: false, reason: "Selecciona la empresa de la plantilla." };
+          return s;
+        }
+        if (t.companyId !== "ambas" && t.companyId !== getCompany()) {
+          result = { ok: false, reason: "La plantilla pertenece a otra empresa." };
+          return rejected(s, "Plantillas", "Plantilla de otra empresa");
+        }
+        if (!t.body.trim()) {
+          result = { ok: false, reason: "La plantilla no puede estar vacía." };
+          return s;
+        }
+        const same = allTemplates(s).filter((x) => x.type === t.type && x.companyId === t.companyId);
+        const major = same.reduce((x, y) => Math.max(x, Number.parseInt(y.version, 10) || 0), 0) + 1;
+        const version = `${major}.0${t.status === "Borrador" ? "-borrador" : ""}`;
+        const id = `tpl-${t.type}-${t.companyId}-${major}`;
+        const tpl: DocTemplate = { id, companyId: t.companyId, type: t.type, title: t.title, version, status: t.status, body: t.body, requiredFields: t.requiredFields, updatedAt: nowStamp(), updatedBy: actor() };
+        result = { ok: true, id };
+        return audit({ ...s, templates: [...(s.templates ?? []), tpl] }, { companyId: t.companyId === "ambas" ? "sistema" : t.companyId, module: "Plantillas", action: "Versión de plantilla", folio: id, detail: `${TEMPLATE_LABEL[t.type]} · v${version} · ${t.status}`, result: "Éxito" });
+      });
+      return result;
     },
 
     logView(module: string, folio: string, detail: string) {

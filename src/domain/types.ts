@@ -30,6 +30,10 @@ export interface CompanyProfile {
   defaultPaymentMethod: PaymentMethod;
   configurationStatus: "demo" | "pending-validation";
   notes: string;
+  /** Ruta del logotipo oficial (p. ej. /branding/apsara.png). Vacío = se muestra el nombre. No se inventan logotipos. */
+  logoUrl?: string;
+  /** Anticipación (días) de las alertas de vencimiento de seguros y GPS. Propuesta técnica: 30, 15, 7 y 1. */
+  alertDays?: number[];
 }
 
 /** Campos comunes de toda entidad operativa. */
@@ -116,6 +120,10 @@ export interface ClientDocument {
   group: "Identificación" | "Domicilio" | "Fiscal" | "Financiero" | "Aval" | "Garantías" | "Inversión";
   status: DocStatus;
   updatedAt?: string;
+  /** Archivo vigente cargado en el sistema (los anteriores quedan como "Reemplazado"). */
+  fileId?: string;
+  uploadedBy?: string;
+  notes?: string;
 }
 
 export interface Client extends Owned {
@@ -245,6 +253,31 @@ export interface Installment extends Owned {
   vatCents: number;
   vatPaidCents: number;
   paidAt?: string;
+  /**
+   * Datos del gasto o gestión recuperable. En Access los gastos son partidas de DetalleDocumentos
+   * (GTOS…, GPS, COM APERTURA…) que se cobran con DetalleCobros: aquí se conserva esa misma estructura
+   * (una partida sin interés ni moratorio) y se agregan folio, responsable, comprobante y cancelación.
+   */
+  expense?: ExpenseInfo;
+}
+
+/* ---------- Gastos y gestiones (recuperables del acreditado) ---------- */
+export type ExpenseStatus = "Pendiente" | "Parcialmente recuperado" | "Recuperado" | "Cancelado";
+
+export interface ExpenseInfo {
+  folio: string;
+  /** Fecha en que la empresa realizó el gasto. */
+  date: string;
+  description: string;
+  notes: string;
+  createdBy: string;
+  createdAt: string;
+  origin: "access" | "sistema";
+  /** Salida real de tesorería asociada (evita contabilizar dos veces la misma salida). */
+  outflow?: { method: PaymentMethod; accountId?: string; cashMovementId?: string; ledgerMovementId?: string; reference?: string };
+  attachmentId?: string;
+  /** Cancelación autorizada: no se borra el registro, deja de sumar al adeudo. */
+  cancelled?: { at: string; by: string; reason: string };
 }
 
 export type GuaranteeType = "Vehículo" | "Inmueble" | "Maquinaria" | "Otro";
@@ -275,6 +308,26 @@ export interface Guarantee extends Owned {
   photos: number;
   vehicle?: VehicleDetails;
   notes: string;
+  /** Póliza de seguro de la garantía. Access no guardaba la vigencia: se captura en el sistema. */
+  insurance?: GuaranteeInsurance;
+  /** Servicio de localización GPS. */
+  gps?: GuaranteeGps;
+}
+
+export interface GuaranteeInsurance {
+  policy: string;
+  insurer: string;
+  startDate?: string;
+  expiresAt?: string;
+  notes?: string;
+}
+
+export interface GuaranteeGps {
+  provider: string;
+  device: string;
+  startDate?: string;
+  expiresAt?: string;
+  notes?: string;
 }
 
 /* ---------- Cobranza ---------- */
@@ -292,7 +345,7 @@ export interface Collection extends Owned {
   id: string;
   folio: string;
   creditId: string;
-  movementType: "Cobro de cuota" | "Abono a capital" | "Pago de conceptos";
+  movementType: "Cobro de cuota" | "Abono a capital" | "Pago de conceptos" | "Recuperación de gastos";
   recordedAt: string;
   paidAt: string;
   time: string;
@@ -431,7 +484,7 @@ export interface FinancialAccount extends Owned {
   status: "Activa" | "Inactiva" | "Pendiente de validar";
 }
 
-export type CashOrigin = "Cobro" | "Desembolso" | "Inversión" | "Rendimiento" | "Retiro" | "Traspaso" | "Ajuste";
+export type CashOrigin = "Cobro" | "Desembolso" | "Inversión" | "Rendimiento" | "Retiro" | "Traspaso" | "Ajuste" | "Gasto";
 
 export interface CashMovement extends Owned {
   id: string;
@@ -443,10 +496,176 @@ export interface CashMovement extends Owned {
   concept: string;
   party: string;
   reference: string;
-  sourceType?: "collection" | "investmentMovement" | "credit";
+  sourceType?: "collection" | "investmentMovement" | "credit" | "expense";
   sourceId?: string;
   amountCents: number;
   operator: string;
+  /** Distingue gastos administrativos de la empresa de gastos recuperables de un acreditado. */
+  category?: CashCategory;
+}
+
+export type CashCategory = "operativo" | "administrativo" | "gasto-recuperable";
+
+/**
+ * Libro de tesorería por cuenta (tabla Movimientos de Access).
+ * En Access las "cuentas" de DetalleBancos son partidas internas (CAPITAL, ORDINARIOS, MORATORIOS, GASTOS,
+ * GPS, IVA, RENDIMIENTOS, NÓMINA…) además de cuentas bancarias reales que se den de alta en el sistema.
+ */
+export interface LedgerMovement extends Owned {
+  id: string;
+  folio: string;
+  date: string;
+  time: string;
+  type: "deposito" | "retiro";
+  accountId?: string;
+  method: PaymentMethod | "otro";
+  reference: string;
+  amountCents: number;
+  concept: string;
+  party: string;
+  /** Clave de expediente o inversión relacionada (campo Clave de Access). */
+  sourceKey?: string;
+  dueDate?: string;
+  status: "Emitido" | "Cancelado";
+  category: CashCategory;
+  sourceType?: "collection" | "investmentMovement" | "expense" | "manual";
+  sourceId?: string;
+  operator: string;
+  origin: "access" | "sistema";
+  cancelled?: { at: string; by: string; reason: string };
+}
+
+/* ---------- Conciliación bancaria ---------- */
+export interface CsvMapping {
+  delimiter: "," | ";" | "\t" | "|";
+  dateFormat: "DD/MM/AAAA" | "AAAA-MM-DD" | "MM/DD/AAAA" | "DD-MM-AAAA";
+  headerRow: boolean;
+  /** Índices de columna (0 = primera). -1 = no existe en el archivo. */
+  date: number;
+  concept: number;
+  reference: number;
+  deposit: number;
+  withdrawal: number;
+  /** Columna de importe con signo (si el banco no separa depósitos y retiros). */
+  amount: number;
+  balance: number;
+  decimalComma: boolean;
+}
+
+export interface BankImport extends Owned {
+  id: string;
+  folio: string;
+  accountId: string;
+  fileName: string;
+  fileHash: string;
+  importedAt: string;
+  importedBy: string;
+  periodFrom: string;
+  periodTo: string;
+  rows: number;
+  valid: number;
+  invalid: number;
+  duplicates: number;
+  mapping: CsvMapping;
+}
+
+export type ReconStatus = "Pendiente" | "Conciliado" | "Diferencia detectada" | "No identificado" | "Requiere revisión";
+export type ReconMatchType = "collection" | "investmentMovement" | "ledger" | "cash" | "expense";
+
+export interface BankLine extends Owned {
+  id: string;
+  importId: string;
+  accountId: string;
+  date: string;
+  concept: string;
+  reference: string;
+  depositCents: number;
+  withdrawalCents: number;
+  balanceCents?: number;
+  /** Huella para detectar duplicados entre importaciones (cuenta + fecha + importes + referencia + concepto). */
+  fingerprint: string;
+  status: ReconStatus;
+  match?: { type: ReconMatchType; id: string; label: string; amountCents: number; confirmedBy: string; confirmedAt: string };
+  classification?: string;
+  notes?: string;
+}
+
+export interface BankReconciliation extends Owned {
+  id: string;
+  folio: string;
+  accountId: string;
+  periodFrom: string;
+  periodTo: string;
+  closedAt: string;
+  closedBy: string;
+  lines: number;
+  reconciled: number;
+  pending: number;
+  depositsCents: number;
+  withdrawalsCents: number;
+  differenceCents: number;
+  notes: string;
+}
+
+/* ---------- Archivos (documentos cargados) ---------- */
+export type FileEntity = "client" | "credit" | "expense" | "investor" | "investment" | "guarantee";
+
+export interface StoredFile extends Owned {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  uploadedAt: string;
+  uploadedBy: string;
+  entityType: FileEntity;
+  entityId: string;
+  docId?: string;
+  status: "Vigente" | "Reemplazado";
+  replacedReason?: string;
+}
+
+/* ---------- Notificaciones ---------- */
+export interface NotificationRead extends Owned {
+  id: string;
+  userId: string;
+  key: string;
+  readAt: string;
+}
+
+/* ---------- Plantillas y documentos generados ---------- */
+export type TemplateType = "solicitud-prestamo" | "contrato-prestamo" | "caratula" | "pagare" | "contrato-inversion" | "addendum-inversion";
+
+export interface DocTemplate {
+  id: string;
+  companyId: CompanyId | "ambas";
+  type: TemplateType;
+  title: string;
+  version: string;
+  /** Una plantilla "Borrador" sólo genera documentos de prueba SIN validez contractual. */
+  status: "Borrador" | "Oficial";
+  /** Texto con variables {{campo}}. No contiene cláusulas legales inventadas. */
+  body: string;
+  requiredFields: string[];
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface GeneratedDoc extends Owned {
+  id: string;
+  folio: string;
+  type: TemplateType;
+  templateId: string;
+  templateVersion: string;
+  templateStatus: "Borrador" | "Oficial";
+  sourceType: "credit" | "investment";
+  sourceId: string;
+  generatedAt: string;
+  generatedBy: string;
+  /** Copia inmutable de los datos usados al generar (un cambio posterior no altera el documento). */
+  snapshot: Record<string, string>;
+  status: "Prueba sin validez" | "Emitido" | "Cancelado";
+  addendum?: { reason: string; effectiveDate: string; changes: string };
 }
 
 export interface CashCut extends Owned {
@@ -548,6 +767,13 @@ export interface CompanySeq {
   investor: number;
   investment: number;
   guarantee: number;
+  /** Secuencias agregadas después (pueden faltar en datos anteriores: se tratan como 0). */
+  expense?: number;
+  ledger?: number;
+  bankImport?: number;
+  recon?: number;
+  file?: number;
+  doc?: number;
 }
 
 export interface DemoState {
@@ -577,6 +803,14 @@ export interface DemoState {
   catalogs: Record<CatalogName, CatalogItem[]>;
   drafts: CollectionDraft[];
   seq: Record<CompanyId, CompanySeq> & { audit: number; ids: number };
+  ledgerMovements: LedgerMovement[];
+  bankImports: BankImport[];
+  bankLines: BankLine[];
+  reconciliations: BankReconciliation[];
+  files: StoredFile[];
+  notificationReads: NotificationRead[];
+  generatedDocs: GeneratedDoc[];
+  templates: DocTemplate[];
 }
 
 export interface CollectionDraft {

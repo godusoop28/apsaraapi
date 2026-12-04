@@ -40,7 +40,9 @@ export const COMPANIES: CompanyProfile[] = [
 ];
 
 export const ROLES: Role[] = ["Administrador", "Dirección", "Operación de créditos", "Cobranza", "Inversiones", "Tesorería", "Consulta"];
-export const PERMISSION_MODULES = ["Panel ejecutivo", "Clientes", "Créditos", "Garantías", "Cobranza", "Inversiones", "Tesorería", "Caja", "Documentos", "Reportes", "Catálogos", "Usuarios y permisos", "Migración"];
+export const PERMISSION_MODULES = ["Panel ejecutivo", "Clientes", "Créditos", "Garantías", "Cobranza", "Gastos y gestiones", "Inversiones", "Tesorería", "Conciliación bancaria", "Caja", "Documentos", "Plantillas", "Reportes", "Notificaciones", "Catálogos", "Usuarios y permisos", "Migración"];
+/** Módulos agregados tras la reunión: no se otorgan automáticamente a todos los roles. */
+export const NEW_PERMISSION_MODULES = ["Gastos y gestiones", "Conciliación bancaria", "Plantillas", "Notificaciones"];
 export const PERMISSION_ACTIONS: { key: PermissionAction; label: string }[] = [
   { key: "consultar", label: "Consultar" },
   { key: "crear", label: "Crear" },
@@ -52,15 +54,15 @@ export const PERMISSION_ACTIONS: { key: PermissionAction; label: string }[] = [
   { key: "exportar", label: "Exportar" },
   { key: "administrar", label: "Administrar" },
 ];
-export const SENSITIVE_MODULES = ["Cobranza", "Inversiones", "Tesorería", "Caja"];
+export const SENSITIVE_MODULES = ["Cobranza", "Gastos y gestiones", "Inversiones", "Tesorería", "Conciliación bancaria", "Caja", "Documentos"];
 
-const ROLE_SCOPE: Record<Role, { full: string[]; read: string[]; register?: boolean; authorize?: boolean }> = {
+const ROLE_SCOPE: Record<Role, { full: string[]; read: string[]; register?: boolean; authorize?: boolean; registerIn?: string[] }> = {
   Administrador: { full: PERMISSION_MODULES, read: [], register: true, authorize: true },
   Dirección: { full: [], read: PERMISSION_MODULES.filter((x) => x !== "Usuarios y permisos"), authorize: true },
-  "Operación de créditos": { full: ["Clientes", "Créditos", "Garantías", "Documentos"], read: ["Panel ejecutivo", "Cobranza", "Reportes"] },
-  Cobranza: { full: ["Cobranza"], read: ["Panel ejecutivo", "Clientes", "Créditos", "Garantías", "Documentos", "Reportes"], register: true },
+  "Operación de créditos": { full: ["Clientes", "Créditos", "Garantías", "Documentos", "Gastos y gestiones"], read: ["Panel ejecutivo", "Cobranza", "Reportes", "Notificaciones"], registerIn: ["Gastos y gestiones"] },
+  Cobranza: { full: ["Cobranza"], read: ["Panel ejecutivo", "Clientes", "Créditos", "Garantías", "Documentos", "Reportes", "Gastos y gestiones", "Notificaciones"], register: true },
   Inversiones: { full: ["Inversiones"], read: ["Panel ejecutivo", "Documentos", "Reportes", "Tesorería"], register: true },
-  Tesorería: { full: ["Tesorería", "Caja"], read: ["Panel ejecutivo", "Cobranza", "Inversiones", "Documentos", "Reportes"], register: true },
+  Tesorería: { full: ["Tesorería", "Caja", "Conciliación bancaria"], read: ["Panel ejecutivo", "Cobranza", "Inversiones", "Documentos", "Reportes", "Gastos y gestiones"], register: true },
   Consulta: { full: [], read: ["Panel ejecutivo", "Clientes", "Créditos", "Garantías", "Cobranza", "Inversiones", "Reportes"] },
 };
 
@@ -78,7 +80,7 @@ export function buildPermissions(): PermissionMatrix {
         else if (key === "imprimir" || key === "exportar") p[key] = read && role !== "Consulta" ? true : key === "imprimir" && read;
         else if (key === "administrar") p[key] = role === "Administrador";
         else if (key === "autorizar") p[key] = (full || read) && !!sc.authorize;
-        else if (key === "registrar") p[key] = full && !!sc.register;
+        else if (key === "registrar") p[key] = full && (!!sc.register || !!sc.registerIn?.includes(mod));
         else if (key === "cancelar") p[key] = role === "Administrador" && SENSITIVE_MODULES.includes(mod);
         else p[key] = full;
       }

@@ -44,6 +44,14 @@ export function scopeState(s: DemoState, ctx: CompanyContext): DemoState {
     cashCuts: f(s.cashCuts),
     documents: f(s.documents),
     drafts: f(s.drafts),
+    ledgerMovements: f(s.ledgerMovements ?? []),
+    bankImports: f(s.bankImports ?? []),
+    bankLines: f(s.bankLines ?? []),
+    reconciliations: f(s.reconciliations ?? []),
+    files: f(s.files ?? []),
+    notificationReads: f(s.notificationReads ?? []),
+    generatedDocs: f(s.generatedDocs ?? []),
+    templates: (s.templates ?? []).filter((t) => t.companyId === "ambas" || t.companyId === ctx),
     audit: s.audit.filter((e) => e.companyId === ctx || e.companyId === "sistema"),
     cashOpeningCents: s.cashOpening[ctx],
   };
@@ -53,9 +61,10 @@ export function scopeState(s: DemoState, ctx: CompanyContext): DemoState {
 export const isVoid = (st: MovementStatus) => st === "Cancelado" || st === "Revertido" || st === "Borrador";
 
 /* ---------- Cuotas ---------- */
-export const balanceOf = (i: Installment) => Math.max(0, i.originalCents - i.paidCents);
+/** Saldo de una partida. Un gasto cancelado deja de ser exigible (el registro se conserva). */
+export const balanceOf = (i: Installment) => (i.expense?.cancelled ? 0 : Math.max(0, i.originalCents - i.paidCents));
 export const lateOf = (i: Installment) => Math.max(0, i.lateFeeCents - i.lateFeePaidCents);
-export const vatOf = (i: Installment) => Math.max(0, (i.vatCents ?? 0) - (i.vatPaidCents ?? 0));
+export const vatOf = (i: Installment) => (i.expense?.cancelled ? 0 : Math.max(0, (i.vatCents ?? 0) - (i.vatPaidCents ?? 0)));
 /** Todo lo pendiente de una partida: saldo + moratorio + IVA. */
 export const pendingOf = (i: Installment) => balanceOf(i) + lateOf(i) + vatOf(i);
 

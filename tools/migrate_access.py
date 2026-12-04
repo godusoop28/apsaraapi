@@ -90,6 +90,9 @@ def title(v):
     return s(v)
 
 
+EXPENSE_KINDS = ("gastos", "gps", "seguro")
+
+
 def kind_of(concept):
     c = s(concept).upper()
     if c.startswith("CAPITAL") or c.startswith("CAP "):
@@ -441,6 +444,12 @@ def migrate_company(cid, path):
                 "originalCents": orig, "paidCents": paid["bal"], "lateFeeCents": paid["mor"], "lateFeePaidCents": paid["mor"],
                 "vatCents": max(vat, paid["iva"]), "vatPaidCents": paid["iva"], "paidAt": paid["last"] or None,
             })
+            if kind_of(x["Concepto"]) in EXPENSE_KINDS:
+                # Gasto o gestión recuperable registrado en Access como partida de DetalleDocumentos.
+                installments[-1]["expense"] = {
+                    "folio": f"{P}-D{x['IdDocumento']}", "date": d(x["Vencimiento"]) or credit["startDate"], "description": "",
+                    "notes": "Migrado de Access (DetalleDocumentos)", "createdBy": "Sistema Access", "createdAt": credit["startDate"], "origin": "access",
+                }
 
         # garantías capturadas en la ficha del cliente (vehículos 1..4)
         for k in (1, 2, 3, 4):
@@ -496,8 +505,14 @@ def migrate_company(cid, path):
         crid = f"{p}-cr-{cb['IdCliente']}"
         if crid not in credit_ids:
             continue
-        allocs = []
+        allocs, extras = [], []
         for x in det_cobros.get(idc, []):
+            if not x["IdDocumento"]:
+                # Cargo suelto del catálogo Conceptos (anualidad GPS, comisión, revisión…): se cobra en el mismo recibo.
+                k = kind_of(x["Concepto"])
+                extras.append({"id": f"{p}-cx-{idc}-{len(extras) + 1}", "label": s(x["Concepto"]), "cents": cents(x.get("PagoSaldo")) + cents(x.get("PagoMorat")),
+                               "kind": k, "vatCents": cents(x.get("PagoIVA")), "legacyReview": k == "otro"})
+                continue
             allocs.append({"installmentId": f"{p}-dd-{x['IdDocumento']}", "concept": s(x["Concepto"]), "dueDate": d(x["Vencimiento"]),
                            "kind": kind_of(x["Concepto"]), "toBalanceCents": cents(x.get("PagoSaldo")), "toLateFeeCents": cents(x.get("PagoMorat")),
                            "toVatCents": cents(x.get("PagoIVA"))})
@@ -508,10 +523,10 @@ def migrate_company(cid, path):
         orphans = [a for a in allocs if a["installmentId"] not in doc_ids]
         collections.append({
             "id": f"{p}-cb-{idc}", "companyId": cid, "legacyId": str(idc), "folio": f"{P}-CB-{folio_n}" + (f"-{idc}" if any(c["folio"] == f"{P}-CB-{folio_n}" for c in collections) else ""),
-            "creditId": crid, "movementType": "Abono a capital" if kinds == {"capital"} else "Cobro de cuota",
+            "creditId": crid, "movementType": "Abono a capital" if kinds == {"capital"} else ("Recuperación de gastos" if kinds and kinds <= set(EXPENSE_KINDS) else ("Pago de conceptos" if not kinds and extras else "Cobro de cuota")),
             "recordedAt": d(cb["FchaReg"]) or d(cb["Fecha"]), "paidAt": d(cb["Fecha"]) or d(cb["FchaReg"]), "time": hm(cb["Hora"]),
             "method": method(cb["FormaPago"]), "bank": s(cb["Banco"]) or None, "reference": s(cb["Referencia"]) or None,
-            "invoice": s(cb["Factura"]) or None, "allocations": allocs, "extras": [],
+            "invoice": s(cb.get("Factura")) or None, "allocations": allocs, "extras": extras,
             "notes": s(cb["Observaciones"]) + (f" [{len(orphans)} partida(s) de cuotas eliminadas en Access]" if orphans else ""),
             "status": "Cancelado" if canc else "Emitido", "operator": "Sistema Access",
         })
@@ -636,16 +651,35 @@ def migrate_company(cid, path):
         "promotores-credito": [{"id": f"{p}-cpc-{x['id']}", "companyId": cid, "key": x["key"], "name": x["name"], "status": "Activo", "notes": ""} for x in promoters if x["scope"] == "Créditos"],
         "promotores-inversion": [{"id": f"{p}-cpi-{x['id']}", "companyId": cid, "key": x["key"], "name": x["name"], "status": "Activo", "notes": ""} for x in promoters if x["scope"] == "Inversiones"],
     }
+    # ---------- libro de tesorería (tabla Movimientos) ----------
+    account_ids = {a["id"] for a in accounts}
+    partida_of = {f"{p}-ac-{r['IdCuenta']}": s(r.get("Titular")).upper() for r in T.get("DetalleBancos", [])}
+    ledger, seq_ledger = [], 0
+    for r in sorted(T.get("Movimientos", []), key=lambda r: (d(r["Fecha"]) or "", r["IdMovimiento"])):
+        acc = f"{p}-ac-{r['IdCuenta']}" if r["IdCuenta"] else None
+        concept = s(r["Concepto"])
+        admin = any(w in (partida_of.get(acc, "") + " " + concept.upper()) for w in ("NÓMINA", "NOMINA", "QUINCENA", "SERVICIOS", "UTILIDADES"))
+        seq_ledger = max(seq_ledger, r["IdMovimiento"])
+        ledger.append({
+            "id": f"{p}-mv-{r['IdMovimiento']}", "companyId": cid, "legacyId": str(r["IdMovimiento"]), "folio": f"{P}-MV-{r['IdMovimiento']}",
+            "date": d(r["Fecha"]), "time": hm(r["Hora"]), "dueDate": d(r["Vencimiento"]) or None,
+            "type": "deposito" if s(r["TipoMov"]).upper().startswith("DEP") else "retiro",
+            "accountId": acc if acc in account_ids else None, "method": method(r["FormaPago"]) if s(r["FormaPago"]) else "otro",
+            "reference": s(r["Referencia"]), "amountCents": cents(r["Importe"]), "concept": concept, "party": entities.get(r["IdEntidad"], ""),
+            "sourceKey": s(r["Clave"]) or None, "status": "Cancelado" if s(r["Status"]).upper().startswith("CANC") else "Emitido",
+            "category": "administrativo" if admin else "operativo", "operator": "Sistema Access", "origin": "access",
+        })
+
     staff = [{"companyId": cid, "legacyId": str(r["IdPersonal"]), "name": s(r["Nombre"]), "position": s(r.get("Puesto")), "department": s(r.get("Depto")),
               "email": s(r.get("Email")), "status": s(r.get("Status"))} for r in T.get("Personal", [])]
 
     entities_out = {
         "clients": list(clients.values()), "guarantors": guarantors, "promoters": promoters, "credits": credits, "installments": installments,
         "guarantees": guarantees, "collections": collections, "investors": list(investors.values()), "investments": investments,
-        "investmentMovements": inv_movs, "banks": banks, "accounts": accounts, "documents": documents_out,
+        "investmentMovements": inv_movs, "banks": banks, "accounts": accounts, "documents": documents_out, "ledgerMovements": ledger,
     }
     seq = {"collection": seq_collection, "cash": 0, "invMov": seq_invmov, "credit": len(credits), "client": len(clients),
-           "investor": len(investors), "investment": len(investments), "guarantee": len(guarantees)}
+           "investor": len(investors), "investment": len(investments), "guarantee": len(guarantees), "expense": 0, "ledger": seq_ledger}
     return entities_out, catalogs, seq, legacy, staff
 
 
