@@ -13,18 +13,13 @@ export interface SessionUser {
   companies: CompanyId[];
   consolidatedAccess: boolean;
   mustChangePassword: boolean;
-  /** PROVISIONAL: sesión del acceso de prueba sin contraseña (solo lectura). */
-  readOnly?: boolean;
 }
-
-/** PROVISIONAL: marca de las sesiones del acceso de prueba sin contraseña. */
-export const TEST_SESSION_MARK = "[acceso-prueba-solo-lectura]";
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
-export async function createSession(res: Response, userId: string, ip: string | null, ua: string | null, expiresAt?: Date) {
+export async function createSession(res: Response, userId: string, ip: string | null, ua: string | null) {
   const token = randomBytes(32).toString("base64url");
-  const expires = expiresAt ?? new Date(Date.now() + env.SESSION_ABSOLUTE_HOURS * 3600_000);
+  const expires = new Date(Date.now() + env.SESSION_ABSOLUTE_HOURS * 3600_000);
   await pool.query(`INSERT INTO sessions (id, user_id, expires_at, ip, user_agent) VALUES ($1,$2,$3,$4,$5)`, [sha256(token), userId, expires, ip, ua?.slice(0, 300) ?? null]);
   // Limpieza oportunista de sesiones vencidas
   pool.query(`DELETE FROM sessions WHERE expires_at < now() OR last_seen_at < now() - ($1 || ' minutes')::interval`, [String(env.SESSION_IDLE_MINUTES)]).catch(() => {});
@@ -56,7 +51,7 @@ export async function readSession(req: Request): Promise<SessionUser | null> {
   const token = req.cookies?.[SESSION_COOKIE];
   if (typeof token !== "string" || token.length < 20 || token.length > 100) return null;
   const r = await pool.query(
-    `SELECT s.id AS sid, s.last_seen_at, s.user_agent, u.id, u.username, u.name, u.email, u.role, u.companies, u.consolidated_access, u.must_change_password
+    `SELECT s.id AS sid, s.last_seen_at, u.id, u.username, u.name, u.email, u.role, u.companies, u.consolidated_access, u.must_change_password
        FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.id = $1 AND s.expires_at > now() AND u.status = 'Activo'
         AND s.last_seen_at > now() - ($2 || ' minutes')::interval`,
@@ -77,6 +72,5 @@ export async function readSession(req: Request): Promise<SessionUser | null> {
     companies: row.companies,
     consolidatedAccess: row.consolidated_access,
     mustChangePassword: row.must_change_password,
-    readOnly: typeof row.user_agent === "string" && row.user_agent.startsWith(TEST_SESSION_MARK),
   };
 }

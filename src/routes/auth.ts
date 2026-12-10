@@ -5,7 +5,7 @@ import { pool } from "../db";
 import { SESSION_COOKIE } from "../env";
 import { clientIp, requireAuth } from "../security/middleware";
 import { dummyHash, hashPassword, passwordProblems, verifyPassword } from "../security/passwords";
-import { clearSessionCookie, createSession, destroySession, revokeUserSessions, TEST_SESSION_MARK } from "../security/sessions";
+import { clearSessionCookie, createSession, destroySession, revokeUserSessions } from "../security/sessions";
 import { refreshUsers, securityEvent } from "../state/engine";
 
 export const auth = Router();
@@ -54,34 +54,6 @@ auth.post("/login", loginLimiter, async (req, res, next) => {
     await destroySession(req);
     await createSession(res, u.id, ip, req.get("user-agent") ?? null);
     await securityEvent({ actor: u.name, companyId: "sistema", module: "Seguridad", action: "Inicio de sesión", folio: "—", detail: "Acceso correcto", result: "Éxito" }, u.id, ip);
-    res.json({ ok: true });
-  } catch (e) {
-    next(e);
-  }
-});
-
-/**
- * PROVISIONAL (verificación de la publicación): acceso con un botón, sin contraseña.
- * - Solo lectura: requireAuth rechaza cualquier operación que no sea consulta.
- * - Vence solo en TEST_LOGIN_UNTIL, igual que las sesiones que crea, aunque no se revierta el código.
- * - Queda registrado en la bitácora de seguridad.
- */
-export const TEST_LOGIN_UNTIL = new Date("2026-12-10T09:00:00Z");
-
-auth.get("/test-login", (_req, res) => res.json({ enabled: Date.now() < TEST_LOGIN_UNTIL.getTime(), until: TEST_LOGIN_UNTIL.toISOString() }));
-
-auth.post("/test-login", loginLimiter, async (req, res, next) => {
-  try {
-    if (Date.now() >= TEST_LOGIN_UNTIL.getTime()) return res.status(404).json({ error: "No encontrado" });
-    const r = await pool.query(
-      `SELECT id, name FROM users WHERE role = 'Administrador' AND status = 'Activo' AND consolidated_access AND NOT must_change_password ORDER BY username LIMIT 1`,
-    );
-    const u = r.rows[0];
-    if (!u) return res.status(404).json({ error: "No hay un usuario disponible para el acceso de prueba" });
-    const ip = clientIp(req);
-    await destroySession(req);
-    await createSession(res, u.id, ip, `${TEST_SESSION_MARK} ${req.get("user-agent") ?? ""}`, TEST_LOGIN_UNTIL);
-    await securityEvent({ actor: u.name, companyId: "sistema", module: "Seguridad", action: "Acceso de prueba sin contraseña", folio: "—", detail: "Sesión de solo lectura para verificar la publicación", result: "Éxito" }, u.id, ip);
     res.json({ ok: true });
   } catch (e) {
     next(e);
