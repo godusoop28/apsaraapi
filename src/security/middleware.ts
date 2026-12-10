@@ -28,6 +28,8 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
   try {
     const u = await readSession(req);
     if (!u) return res.status(401).json({ error: "Sesión no válida o vencida" });
+    // PROVISIONAL: el acceso de prueba sin contraseña sólo puede consultar.
+    if (u.readOnly && req.method !== "GET" && req.method !== "HEAD") return res.status(403).json({ error: "Acceso de prueba: solo lectura" });
     req.user = u;
     next();
   } catch (e) {
