@@ -49,7 +49,8 @@ export function buildApp() {
   });
 
   app.use("/api", rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: "draft-7", legacyHeaders: false, message: { error: "Demasiadas solicitudes" } }));
-  app.get("/api/health", (_req, res) => res.json({ ok: true }));
+  // Commit desplegado (Render define RENDER_GIT_COMMIT): permite comprobar qué versión está publicada.
+  app.get("/api/health", (_req, res) => res.json({ ok: true, version: (process.env.RENDER_GIT_COMMIT || "local").slice(0, 7) }));
   app.use("/api", csrf);
   app.use("/api/auth", auth);
   app.use("/api/users", requireAuth, requirePasswordFresh, users);
