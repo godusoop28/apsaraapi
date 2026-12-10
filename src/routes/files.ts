@@ -4,7 +4,8 @@ import { z } from "zod";
 import { pool } from "../db";
 import type { CompanyId, DemoState, Role } from "../domain/types";
 import { clientIp } from "../security/middleware";
-import { canAccessCompany, getState, HttpError, runAction } from "../state/engine";
+import { canAccessCompany, FILE_MODULE, getState, HttpError, runAction, scopeRows } from "../state/engine";
+import type { EntityKey } from "../state/tables";
 
 /**
  * Carga y descarga protegida de archivos (expedientes, comprobantes de gastos).
@@ -76,8 +77,8 @@ files.post("/files", express.json({ limit: "12mb" }), async (req, res, next) => 
       await pool.query("DELETE FROM file_blobs WHERE id = $1", [id]).catch(() => {});
       return res.status(409).json({ error: r?.reason ?? "No se pudo registrar el archivo" });
     }
-    const allowed = new Set<string>(user.role === "Administrador" ? ["apsara", "ashir"] : user.companies);
-    const upserts = Object.fromEntries(Object.entries(out.patch.upserts).map(([k, v]) => [k, (v ?? []).filter((x) => allowed.has(x.companyId))]));
+    const st = await getState();
+    const upserts = Object.fromEntries(Object.entries(out.patch.upserts).map(([k, v]) => [k, scopeRows(st, user, k as EntityKey, (v ?? []) as { companyId: string }[])]));
     res.json({ id, result: out.result, version: out.version, patch: { ...out.patch, upserts } });
   } catch (e) {
     if (e instanceof HttpError) return res.status(e.status).json({ error: e.message });
@@ -94,6 +95,8 @@ files.get("/files/:id", async (req, res, next) => {
     if (!meta || !canAccessCompany(req.user!, meta.companyId as CompanyId)) return res.status(404).json({ error: "No encontrado" });
     const module = meta.entityType === "expense" ? "Gastos y gestiones" : "Documentos";
     if (!can(s, req.user!.role, module, "consultar")) return res.status(403).json({ error: "Sin permiso para consultar este archivo" });
+    // Además del módulo Documentos, el rol debe poder consultar el módulo dueño del expediente (p. ej. Inversiones).
+    if (!can(s, req.user!.role, FILE_MODULE[meta.entityType] ?? module, "consultar")) return res.status(403).json({ error: "Sin permiso para consultar este archivo" });
     const r = await pool.query<{ mime: string; content: Buffer }>("SELECT mime, content FROM file_blobs WHERE id = $1 AND company_id = $2", [meta.id, meta.companyId]);
     if (!r.rows.length) return res.status(404).json({ error: "No encontrado" });
     res.set({

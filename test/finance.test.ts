@@ -6,9 +6,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { makeActions } from "../src/domain/actions";
 import { COMPANIES } from "../src/domain/config";
-import { accessAforo, accessPosition, creditDebt, creditStatement, expenseStatus, expenseTotals, filterStatement, investmentRates, listExpenses, matchCandidates, coverageStatus } from "../src/domain/finance";
+import { lateFeeDue, accessAforo, accessPosition, creditDebt, creditStatement, expenseStatus, expenseTotals, filterStatement, investmentRates, listExpenses, matchCandidates, coverageStatus } from "../src/domain/finance";
 import { bankFingerprint, interpretCsv, parseAmount, parseDate, safeCell, splitCsv, DEFAULT_MAPPING } from "../src/domain/recon";
 import { summarizeCredit } from "../src/domain/selectors";
+import { buildSchedule } from "../src/domain/schedule";
 import { missingFields, renderTemplate, defaultTemplates } from "../src/domain/templates";
 import type { BankLine, Collection, Credit, DemoState, Installment } from "../src/domain/types";
 
@@ -83,9 +84,10 @@ test("gastos: no generan interés ni moratorio y su estatus se deriva del saldo"
   const debt = creditDebt(summarizeCredit(credit, rows));
   assert.equal(debt.capital, 10_000_000);
   assert.equal(debt.expenses, 100_000);
-  assert.equal(debt.late, 0);
-  // Moratorio estimado (regla Access) sólo sobre intereses, nunca sobre gastos: 10% de 3,000.00
-  assert.equal(debt.lateEstimated, 30_000);
+  // Regla DetalleSaldosX de Express: el moratorio de un INT MES vencido (> 10 días) forma parte del adeudo,
+  // sólo sobre intereses y nunca sobre gastos: 10 % de 3,000.00. Ya no se deja aparte como «estimado».
+  assert.equal(debt.late, 30_000);
+  assert.equal(debt.lateEstimated, 0);
   assert.equal(debt.total, debt.capital + debt.interest + debt.late + debt.expenses + debt.other + debt.vat);
 });
 
@@ -200,11 +202,10 @@ test("garantías: vigencia de seguro y GPS", () => {
   assert.equal(coverageStatus("2999-01-01"), "Vigente");
 });
 
-test("moratorios: el registrado se suma una sola vez y el estimado queda aparte", () => {
+test("moratorios: el registrado (SaldoMorat) se suma una sola vez y no se recalcula", () => {
   const withLate = rows.map((r) => (r.id === "i2" ? { ...r, lateFeeCents: 25_000, lateFeePaidCents: 5_000 } : r));
   const debt = creditDebt(summarizeCredit(credit, withLate));
   assert.equal(debt.late, 20_000);
-  // El total no incluye el moratorio estimado (regla de Access pendiente de validar).
   assert.equal(debt.total, debt.capital + debt.interest + debt.late + debt.expenses + debt.other + debt.vat);
 });
 
@@ -323,4 +324,44 @@ test("consulta ConCliente de Access: pago pendiente, liquidación y aforo (umbra
   assert.equal(accessAforo(1_000, 0), null);
   const cancelled = accessPosition(summarizeCredit({ ...credit, closedStatus: "Cancelado" } as Credit, xs));
   assert.equal(cancelled.pagoLiquid, 0);
+});
+
+test("moratorio Express (DetalleSaldosX): saldo × IntMoratorio de la partida tras 10 días y saldo ≥ $0.50", () => {
+  const i = row("m1", "interes", "2024-03-15", 461_178, 0, { lateRatePct: 5 });
+  assert.deepEqual([lateFeeDue(i, credit, "2024-03-25").cents, lateFeeDue(i, credit, "2024-03-25").source], [0, "ninguno"]); // día 10: aún no
+  assert.deepEqual([lateFeeDue(i, credit, "2024-03-26").cents, lateFeeDue(i, credit, "2024-03-26").source], [23_059, "calculado"]); // 4,611.78 × 5 %
+  assert.equal(lateFeeDue({ ...i, paidCents: 461_178 - 49 }, credit, "2024-04-30").cents, 0); // saldo < $0.50
+  assert.equal(lateFeeDue(row("c1", "capital", "2024-03-15", 1_000_000), credit, "2024-05-01").cents, 0); // CAPITAL sin tasa
+  assert.equal(lateFeeDue(row("m2", "interes", "2024-03-15", 100_000), credit, "2024-05-01").cents, 10_000); // sin tasa de partida: la del crédito
+  const reg = lateFeeDue({ ...i, lateFeeCents: 30_000, lateFeePaidCents: 12_000 }, credit, "2024-09-01");
+  assert.deepEqual([reg.cents, reg.source], [18_000, "registrado"]); // SaldoMorat = Morat − PagoMorat, no se recalcula
+});
+
+test("cobro: el moratorio no excede el vigente; el parcial queda asentado y la reversión lo restituye", () => {
+  const h = harness();
+  const base = { creditId: "cr1", paidAt: "2024-05-01", method: "transferencia" as const, accountId: "ac1", reference: "R1", extras: [], notes: "" };
+  const al = (late: number, bal = 0) => [{ installmentId: "i2", concept: "INT MES i2", dueDate: "2024-03-15", kind: "interes" as const, toBalanceCents: bal, toLateFeeCents: late }];
+  const due = lateFeeDue(h.get().installments.find((r) => r.id === "i2")!, credit, "2026-12-01").cents;
+  assert.equal(due, 30_000);
+  assert.equal(h.a.registerCollection({ ...base, allocations: al(due + 1) }).ok, false);
+  const r = h.a.registerCollection({ ...base, allocations: al(10_000, 50_000) });
+  assert.ok(r.ok);
+  const i2 = h.get().installments.find((x) => x.id === "i2")!;
+  assert.deepEqual([i2.lateFeeCents, i2.lateFeePaidCents, i2.paidCents], [30_000, 10_000, 50_000]);
+  assert.equal(h.a.reverseCollection((r as { id: string }).id, "ab").ok, false); // motivo obligatorio
+  assert.ok(h.a.reverseCollection((r as { id: string }).id, "Captura equivocada").ok);
+  const back = h.get().installments.find((x) => x.id === "i2")!;
+  assert.deepEqual([back.lateFeeCents, back.lateFeePaidCents, back.paidCents], [0, 0, 0]);
+});
+
+test("calendario: capital al vencimiento (Express: CAPITAL con NumPagos = 1)", () => {
+  const rows = buildSchedule({ creditId: "cv", companyId: "apsara", mode: "capital_total", principalCents: 10_000_000, term: 6, rate: { value: 3, period: "mensual" }, startDate: "2024-01-15", capitalAtMaturity: true });
+  const cap = rows.filter((r) => r.kind === "capital");
+  const int = rows.filter((r) => r.kind === "interes");
+  assert.equal(cap.length, 1);
+  assert.deepEqual([cap[0].originalCents, cap[0].dueDate], [10_000_000, "2024-07-15"]);
+  assert.equal(int.length, 6);
+  assert.ok(int.every((r) => r.originalCents === 300_000));
+  // En pago fijo la opción no aplica: el capital se amortiza en cada pago.
+  assert.equal(buildSchedule({ creditId: "pf", companyId: "apsara", mode: "pago_fijo", principalCents: 10_000_000, term: 6, rate: { value: 3, period: "mensual" }, startDate: "2024-01-15", capitalAtMaturity: true }).filter((r) => r.kind === "capital").length, 6);
 });

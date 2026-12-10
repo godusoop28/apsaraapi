@@ -108,7 +108,54 @@ export const ACTIONS: Record<string, ActionSpec> = {
         extras: z.array(extra).max(50),
         gpsCents: cents.optional(),
         cashDisbursement: z.boolean().optional(),
+        legacyKey: optStr(30),
       }),
+    ]),
+  },
+  updateClient: { module: "Clientes", perm: "editar", args: z.tuple([id, bounded]) },
+  updateInvestor: { module: "Inversiones", perm: "editar", args: z.tuple([id, bounded]) },
+  updateInvestment: {
+    module: "Inversiones",
+    perm: "editar",
+    args: z.tuple([
+      id,
+      z.object({ key: optStr(30), notes: optStr(2000), notesOps: optStr(2000), advisor: optStr(200), promoterId: optStr(80), channel: method.optional(), relatedInvestmentId: optStr(80) }).strict(),
+    ]),
+  },
+  updateInvestmentTerms: {
+    module: "Inversiones",
+    perm: "autorizar",
+    args: z.tuple([
+      id,
+      z
+        .object({
+          principalCents: cents.optional(),
+          rate: rate.optional(),
+          term: z.number().int().min(1).max(600).optional(),
+          startDate: isoDate.optional(),
+          firstPaymentDate: isoDate.optional(),
+          frequency: z.enum(["Mensual", "Bimestral", "Trimestral", "Al vencimiento"]).optional(),
+        })
+        .strict(),
+      str(1000),
+    ]),
+  },
+  updateCredit: {
+    module: "Créditos",
+    perm: "editar",
+    args: z.tuple([
+      id,
+      z
+        .object({
+          key: optStr(30),
+          channel: method.optional(),
+          promoterIds: z.array(id).max(20).optional(),
+          notesGeneral: optStr(4000),
+          notesCollection: optStr(4000),
+          fixedConditions: optStr(4000),
+          paymentDay: z.number().int().min(1).max(31).optional(),
+        })
+        .strict(),
     ]),
   },
   addGuarantee: { module: "Garantías", perm: "crear", args: z.tuple([guaranteeFields.extend({ creditId: id })]) },

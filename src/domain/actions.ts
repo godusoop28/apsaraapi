@@ -1,8 +1,9 @@
 import { addMonths, CUTOFF, money, nowStamp, nowTime } from "./format";
-import { accountMovements, isExpenseKind } from "./finance";
+import { CONCEPT_ACCOUNTS, cashModeOf, COMPANIES } from "./config";
+import { accountMovements, isExpenseKind, lateFeeDue } from "./finance";
 import { bankFingerprint } from "./recon";
 import { buildSchedule, pendingCreditRules, pendingInvestmentRules } from "./schedule";
-import { balanceOf, collectionTotal } from "./selectors";
+import { balanceOf, collectionTotal, companyCashDay } from "./selectors";
 import { defaultTemplates, missingFields, pickTemplate, templateData, TEMPLATE_LABEL } from "./templates";
 import type {
   Allocation,
@@ -25,6 +26,7 @@ import type {
   CatalogName,
   Client,
   Collection,
+  CollectionSplit,
   CompanyContext,
   CompanyId,
   CompanyProfile,
@@ -80,6 +82,29 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
   };
   /** Una línea bancaria dentro de un periodo de conciliación cerrado ya no puede modificarse. */
   const closedPeriod = (s: DemoState, line: BankLine) => (s.reconciliations ?? []).find((r) => r.accountId === line.accountId && line.date >= r.periodFrom && line.date <= r.periodTo);
+  /** Modo de efectivo de la empresa (caja física, cuentas internas por concepto como en Express, o ninguno). */
+  const cashMode = (s: DemoState, cid: CompanyId) => cashModeOf(s.companies.find((c) => c.id === cid) ?? COMPANIES.find((c) => c.id === cid));
+  /** Cuenta interna por concepto (IdCuenta de Express) dentro de la empresa; undefined si no existe. */
+  const conceptAccount = (s: DemoState, cid: CompanyId, part: keyof (typeof CONCEPT_ACCOUNTS)["apsara"]) => {
+    const n = CONCEPT_ACCOUNTS[cid]?.[part];
+    return n == null ? undefined : s.accounts.find((a) => a.companyId === cid && a.legacyId === String(n))?.id;
+  };
+  const kindAccount = (k: ConceptKind | undefined): keyof (typeof CONCEPT_ACCOUNTS)["apsara"] | null =>
+    k === "capital" ? "capital" : k === "interes" ? "interes" : k === "gps" ? "gps" : k === "gastos" || k === "seguro" ? "gastos" : null;
+  /** Clave única dentro de la empresa (sin distinguir mayúsculas). */
+  const keyTaken = (list: { companyId: string; key: string; id: string }[], cid: CompanyId, key: string, exceptId?: string) =>
+    list.some((x) => x.companyId === cid && x.id !== exceptId && x.key.trim().toUpperCase() === key.trim().toUpperCase());
+  /** Genera una clave interna que no colisione con las existentes (corrige el riesgo de claves repetidas). */
+  const uniqueKey = (list: { companyId: string; key: string; id: string }[], cid: CompanyId, make: (n: number) => string, start: number) => {
+    let n = start;
+    while (keyTaken(list, cid, make(n))) n++;
+    return make(n);
+  };
+  const LEGACY_KEY = /^[A-Za-z0-9][A-Za-z0-9.\-\/ ]{0,29}$/;
+  /** Registro de cambios campo por campo (los datos personales sólo se registran por nombre de campo). */
+  const changedFields = (before: Record<string, unknown>, patch: Record<string, unknown>) =>
+    Object.keys(patch).filter((k) => JSON.stringify(before[k] ?? null) !== JSON.stringify(patch[k] ?? null));
+
   /** Barrera de escritura: ninguna operación desde la vista consolidada ni hacia otra empresa. */
   const guard = (cid: CompanyId): string | null => {
     const ctx = getCompany();
@@ -123,6 +148,59 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
     return result;
   };
 
+  /** Campos editables de una persona (Express: Clientes1 / Inversores1 en modo edición). Nunca id, clave, empresa ni fechas de alta. */
+  const PERSON_FIELDS = {
+    client: ["name", "personType", "sex", "birthDate", "birthPlace", "constitutionDate", "legalRep", "maritalStatus", "spouse", "maritalRegime", "dependents", "status", "rfc", "curp", "contact", "address", "employment", "economic", "references", "notes"],
+    investor: ["name", "personType", "sex", "status", "birthDate", "constitutionDate", "legalRep", "maritalStatus", "maritalRegime", "rfc", "curp", "contact", "address", "employment", "economic", "beneficiaries", "notes"],
+  } as const;
+  const updatePerson = (kind: "client" | "investor", id: string, patch: Record<string, unknown>): WriteResult => {
+    let result: WriteResult = { ok: false, reason: "" };
+    const mod = kind === "client" ? "Clientes" : "Inversiones";
+    set((s0) => {
+      const s = s0;
+      const list = (kind === "client" ? s.clients : s.investors) as unknown as (Record<string, unknown> & { id: string; key: string; companyId: CompanyId })[];
+      const cur = list.find((x) => x.id === id);
+      if (!cur) {
+        result = { ok: false, reason: kind === "client" ? "Cliente inexistente" : "Inversionista inexistente" };
+        return s;
+      }
+      const g = guard(cur.companyId);
+      if (g) {
+        result = { ok: false, reason: g };
+        return rejected(s, mod, g);
+      }
+      const clean: Record<string, unknown> = {};
+      for (const k of PERSON_FIELDS[kind]) if (k in patch && patch[k] !== undefined) clean[k] = typeof patch[k] === "string" ? (patch[k] as string).trim() : patch[k];
+      // Express sólo exige el nombre (Nombre: requerido); el resto puede completarse después.
+      if ("name" in clean && String(clean.name ?? "").trim().length < 3) {
+        result = { ok: false, reason: "El nombre es obligatorio (mínimo 3 caracteres)." };
+        return s;
+      }
+      if (kind === "investor" && Array.isArray(clean.beneficiaries)) {
+        const total = (clean.beneficiaries as { pct?: number; name?: string }[]).reduce((x, b) => x + (Number(b.pct) || 0), 0);
+        if (total > 100.0001) {
+          result = { ok: false, reason: `Los porcentajes de beneficiarios suman ${total} %; no pueden exceder 100 %.` };
+          return s;
+        }
+        if ((clean.beneficiaries as { name?: string }[]).some((b) => !String(b.name ?? "").trim())) {
+          result = { ok: false, reason: "Cada beneficiario debe tener nombre." };
+          return s;
+        }
+      }
+      const changed = changedFields(cur, clean);
+      if (!changed.length) {
+        result = { ok: false, reason: "No hay cambios que guardar." };
+        return s;
+      }
+      const upd = { ...cur, ...clean, updatedAt: nowStamp() };
+      const ns = kind === "client" ? { ...s, clients: s.clients.map((x) => (x.id === id ? (upd as unknown as Client) : x)) } : { ...s, investors: s.investors.map((x) => (x.id === id ? (upd as unknown as Investor) : x)) };
+      result = { ok: true, id };
+      // Los datos personales no se copian a la bitácora: sólo los campos modificados.
+      return audit(ns, { companyId: cur.companyId, module: mod, action: kind === "client" ? "Cliente modificado" : "Inversionista modificado", folio: cur.key, detail: `Campos: ${changed.join(", ")}`, result: "Éxito" });
+    });
+    return result;
+  };
+
   return {
     registerCollection(input: {
       creditId: string;
@@ -155,6 +233,11 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           result = { ok: false, reason: "La cuenta seleccionada no pertenece a la empresa del crédito." };
           return rejected(s, "Cobranza", "Cuenta de otra empresa");
         }
+        const mode = cashMode(s, cid);
+        if (input.method === "efectivo" && mode === "ninguno") {
+          result = { ok: false, reason: "La empresa no tiene habilitados los cobros en efectivo." };
+          return rejected(s, "Cobranza", "Efectivo no habilitado");
+        }
         if (input.allocations.some((a) => !s.installments.some((r) => r.id === a.installmentId && r.creditId === credit.id))) {
           result = { ok: false, reason: "Hay partidas que no pertenecen al crédito seleccionado." };
           return rejected(s, "Cobranza", "Partidas de otro crédito");
@@ -173,6 +256,20 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
             result = { ok: false, reason: `El pago a ${r.concept} (${fmt(amount)}) excede su saldo pendiente (${fmt(balanceOf(r))}).` };
             return rejected(s, "Cobranza", "Pago mayor al saldo de la partida");
           }
+        }
+        // Moratorios (regla DetalleSaldosX de Express): no se cobra más que el moratorio vigente de la partida.
+        // Si el moratorio vigente es el calculado, este cobro lo asienta (SaldoMorat = Morat − PagoMorat).
+        const perLate = new Map<string, number>();
+        for (const a of input.allocations) if (a.toLateFeeCents > 0) perLate.set(a.installmentId, (perLate.get(a.installmentId) ?? 0) + a.toLateFeeCents);
+        const assess = new Map<string, number>();
+        for (const [instId, amount] of perLate) {
+          const r = s.installments.find((x) => x.id === instId)!;
+          const lf = lateFeeDue(r, credit, CUTOFF);
+          if (amount > lf.cents) {
+            result = { ok: false, reason: `El moratorio aplicado a ${r.concept} (${fmt(amount)}) excede el moratorio vigente (${fmt(lf.cents)}).` };
+            return rejected(s, "Cobranza", "Moratorio mayor al vigente");
+          }
+          if (lf.source === "calculado") assess.set(instId, lf.cents);
         }
         const totalIn = input.allocations.reduce((x, a) => x + a.toBalanceCents + a.toLateFeeCents + (a.toVatCents ?? 0), 0) + input.extras.reduce((x, e) => x + Math.max(0, e.cents) + Math.max(0, e.vatCents ?? 0), 0);
         if (totalIn <= 0) {
@@ -211,23 +308,56 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           bank: input.method === "transferencia" ? s.banks.find((b) => b.id === acc?.bankId)?.name : undefined,
           reference: input.reference,
           invoice: input.invoice,
-          allocations: input.allocations.filter((a) => a.toBalanceCents > 0 || a.toLateFeeCents > 0 || (a.toVatCents ?? 0) > 0),
+          allocations: input.allocations
+            .filter((a) => a.toBalanceCents > 0 || a.toLateFeeCents > 0 || (a.toVatCents ?? 0) > 0)
+            .map((a, i, arr) => (assess.has(a.installmentId) && arr.findIndex((x) => x.installmentId === a.installmentId) === i ? { ...a, lateAssessedCents: assess.get(a.installmentId) } : a)),
           extras: input.extras,
           notes: input.notes,
           status: "Emitido",
           operator: actor(),
         };
+        // Efectivo sin caja física (Express ASHIR): cada importe va a la cuenta interna de su concepto.
+        if (input.method === "efectivo" && mode === "cuentas") {
+          const dist: CollectionSplit[] = [];
+          const missing: string[] = [];
+          const push = (part: CollectionSplit["part"], acc: keyof (typeof CONCEPT_ACCOUNTS)["apsara"] | null, concept: string, cents: number) => {
+            if (cents <= 0) return;
+            const accountId = (acc && conceptAccount(s, cid, acc)) || (input.accountId && s.accounts.some((x) => x.id === input.accountId && x.companyId === cid) ? input.accountId : undefined);
+            if (!accountId) missing.push(concept);
+            else dist.push({ accountId, part, concept, cents });
+          };
+          for (const a of col.allocations) {
+            const r = s.installments.find((x) => x.id === a.installmentId)!;
+            push(kindAccount(r.kind) ? "saldo" : "otro", kindAccount(r.kind), r.concept, a.toBalanceCents);
+            push("moratorio", "moratorio", `Moratorio ${r.concept}`, a.toLateFeeCents);
+            push("iva", "iva", `IVA ${r.concept}`, a.toVatCents ?? 0);
+          }
+          for (const e of col.extras) {
+            push(kindAccount(e.kind) ? "saldo" : "otro", kindAccount(e.kind), e.label, Math.max(0, e.cents));
+            push("iva", "iva", `IVA ${e.label}`, Math.max(0, e.vatCents ?? 0));
+          }
+          if (missing.length) {
+            result = { ok: false, reason: `No hay cuenta interna para: ${missing.join(", ")}. Selecciona la cuenta en la que se asienta.` };
+            return rejected(s, "Cobranza", "Concepto sin cuenta interna");
+          }
+          col.distribution = dist;
+        }
         const installments = s.installments.map((r) => {
           const a = col.allocations.find((x) => x.installmentId === r.id);
           if (!a) return r;
-          return { ...r, paidCents: r.paidCents + a.toBalanceCents, lateFeePaidCents: r.lateFeePaidCents + a.toLateFeeCents, vatPaidCents: (r.vatPaidCents ?? 0) + (a.toVatCents ?? 0), paidAt: input.paidAt };
+          const toBal = col.allocations.filter((x) => x.installmentId === r.id).reduce((x, y) => x + y.toBalanceCents, 0);
+          const toLate = col.allocations.filter((x) => x.installmentId === r.id).reduce((x, y) => x + y.toLateFeeCents, 0);
+          const toVat = col.allocations.filter((x) => x.installmentId === r.id).reduce((x, y) => x + (y.toVatCents ?? 0), 0);
+          const fee = assess.has(r.id) ? r.lateFeePaidCents + assess.get(r.id)! : r.lateFeeCents;
+          return { ...r, paidCents: r.paidCents + toBal, lateFeeCents: fee, lateFeePaidCents: r.lateFeePaidCents + toLate, vatPaidCents: (r.vatPaidCents ?? 0) + toVat, paidAt: input.paidAt };
         });
         s = { ...s, seq, collections: [...s.collections, col], installments };
         const total = collectionTotal(col);
-        if (input.method === "efectivo") {
+        if (input.method === "efectivo" && mode === "caja") {
           s = addCash(s, { companyId: cid, date: input.paidAt, time: col.time, direction: "entrada", origin: "Cobro", concept: `Cobro ${credit.key}`, party: client.name, reference: folio, sourceType: "collection", sourceId: id, amountCents: total, operator: actor() });
         }
-        s = audit(s, { companyId: cid, module: "Cobranza", action: "Cobro registrado", folio, detail: `${credit.key} · ${input.method === "efectivo" ? "Efectivo" : "Transferencia"} · ${fmt(total)}`, result: "Éxito" });
+        const lateTxt = col.allocations.some((a) => a.toLateFeeCents > 0) ? ` · moratorio ${fmt(col.allocations.reduce((x, a) => x + a.toLateFeeCents, 0))}` : "";
+        s = audit(s, { companyId: cid, module: "Cobranza", action: "Cobro registrado", folio, detail: `${credit.key} · ${input.method === "efectivo" ? (mode === "cuentas" ? "Efectivo (cuentas internas)" : "Efectivo") : "Transferencia"} · ${fmt(total)}${lateTxt}`, result: "Éxito" });
         s = { ...s, drafts: s.drafts.filter((d) => d.creditId !== credit.id), documents: [{ id: `recibo-cobro--${id}`, companyId: cid, type: "recibo-cobro", sourceId: id, date: input.paidAt, version: "v1.0", status: "Generado" }, ...s.documents] };
         result = { ok: true, id };
         return s;
@@ -268,18 +398,29 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           result = { ok: false, reason: g };
           return rejected(s, "Cobranza", g);
         }
+        // Misma regla que la pantalla, ahora validada también en el servidor.
+        if ((note ?? "").trim().length < 4) {
+          result = { ok: false, reason: "Indica el motivo de la reversión (mínimo 4 caracteres)." };
+          return rejected(s, "Cobranza", "Reversión sin motivo suficiente");
+        }
         const installments = s.installments.map((r) => {
-          const a = col.allocations.find((x) => x.installmentId === r.id);
-          if (!a) return r;
-          return { ...r, paidCents: Math.max(0, r.paidCents - a.toBalanceCents), lateFeePaidCents: Math.max(0, r.lateFeePaidCents - a.toLateFeeCents), vatPaidCents: Math.max(0, (r.vatPaidCents ?? 0) - (a.toVatCents ?? 0)) };
+          const mine = col.allocations.filter((x) => x.installmentId === r.id);
+          if (!mine.length) return r;
+          const bal = mine.reduce((x, a) => x + a.toBalanceCents, 0);
+          const late = mine.reduce((x, a) => x + a.toLateFeeCents, 0);
+          const vat = mine.reduce((x, a) => x + (a.toVatCents ?? 0), 0);
+          const assessed = mine.reduce((x, a) => x + (a.lateAssessedCents ?? 0), 0);
+          const latePaid = Math.max(0, r.lateFeePaidCents - late);
+          // El moratorio que asentó este cobro se retira: vuelve a calcularse con la regla (no se duplica).
+          return { ...r, paidCents: Math.max(0, r.paidCents - bal), lateFeeCents: Math.max(latePaid, r.lateFeeCents - assessed), lateFeePaidCents: latePaid, vatPaidCents: Math.max(0, (r.vatPaidCents ?? 0) - vat) };
         });
-        s = { ...s, installments, collections: s.collections.map((c) => (c.id === id ? { ...c, status: "Revertido" as const, reversedAt: CUTOFF, reversalNote: note } : c)) };
+        s = { ...s, installments, collections: s.collections.map((c) => (c.id === id ? { ...c, status: "Revertido" as const, reversedAt: CUTOFF, reversalNote: note.trim() } : c)) };
         if (col.method === "efectivo") {
           const credit = s.credits.find((c) => c.id === col.creditId)!;
           s = addCash(s, { companyId: col.companyId, date: CUTOFF, time: "18:00", direction: "salida", origin: "Ajuste", concept: `Reversa de ${col.folio}`, party: s.clients.find((c) => c.id === credit.clientId)?.name ?? "", reference: `${col.folio}-R`, sourceType: "collection", sourceId: col.id, amountCents: collectionTotal(col), operator: actor() });
         }
         result = { ok: true, id };
-        return audit(s, { companyId: col.companyId, module: "Cobranza", action: "Reversión de cobro", folio: col.folio, detail: note || "Sin observación", result: "Éxito" });
+        return audit(s, { companyId: col.companyId, module: "Cobranza", action: "Reversión de cobro", folio: col.folio, detail: note.trim(), result: "Éxito" });
       });
       return result;
     },
@@ -291,7 +432,7 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         if (cid === "consolidado") return rejected(s, "Clientes", "Alta bloqueada en consolidado");
         const { n, seq } = bump(s, cid, "client");
         id = `${IDP[cid]}cl${pad(n, 2)}`;
-        const key = `${prefix(s, cid)}-CL-${pad(n, 3)}`;
+        const key = uniqueKey(s.clients, cid, (k) => `${prefix(s, cid)}-CL-${pad(k, 3)}`, n);
         const ns = { ...s, seq, clients: [...s.clients, { references: [], documents: [], status: "En revisión" as const, ...c, id, key, companyId: cid, createdAt: CUTOFF, demo: true }] };
         return audit(ns, { companyId: cid, module: "Clientes", action: "Alta de cliente", folio: key, detail: c.name, result: "Éxito" });
       });
@@ -305,6 +446,8 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
       extras: ExtraConcept[];
       gpsCents?: number;
       cashDisbursement?: boolean;
+      /** Clave del expediente tal como se maneja en Express (p. ej. P0138); se captura a mano, como en Access. */
+      legacyKey?: string;
     }): string {
       let id = "";
       set((s0) => {
@@ -314,10 +457,12 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         const client = s.clients.find((c) => c.id === input.credit.clientId);
         if (!client || client.companyId !== cid) return rejected(s, "Créditos", "Cliente de otra empresa");
         const profile = s.companies.find((c) => c.id === cid)!;
+        const lk = input.legacyKey?.trim().toUpperCase();
+        if (lk && (!LEGACY_KEY.test(lk) || keyTaken(s.credits, cid, lk))) return rejected(s, "Créditos", lk && LEGACY_KEY.test(lk) ? `La clave ${lk} ya existe en la empresa` : "Clave de expediente inválida");
         const { n, seq } = bump(s, cid, "credit");
         s = { ...s, seq };
         id = `${IDP[cid]}cr${pad(n, 2)}`;
-        const key = `${prefix(s, cid)}-CR-${pad(n, 3)}`;
+        const key = lk || uniqueKey(s.credits, cid, (k) => `${prefix(s, cid)}-CR-${pad(k, 3)}`, n);
         const { notes, ...rest } = input.credit;
         const credit: Credit = {
           ...rest,
@@ -344,6 +489,7 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           gps: input.gpsCents ? { label: "GPS", cents: input.gpsCents } : undefined,
           concepts: input.extras.map((e) => ({ label: e.label, kind: e.kind ?? "otro", cents: e.cents })),
           vatPct: profile.taxFieldsEnabled ? profile.demoVatPct : null,
+          capitalAtMaturity: credit.capitalAtMaturity && credit.mode !== "pago_fijo",
         });
         let gseq = s.seq[cid].guarantee;
         const guarantees: Guarantee[] = input.guarantees.map((g) => {
@@ -358,8 +504,15 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           guarantees: [...s.guarantees, ...guarantees],
           guarantors: input.guarantor ? [...s.guarantors, { ...input.guarantor, id: `av-${id}`, creditId: id, companyId: cid, relation: "Aval" }] : s.guarantors,
         };
-        if (credit.channel === "efectivo" && input.cashDisbursement) {
+        if (credit.channel === "efectivo" && input.cashDisbursement && cashMode(s, cid) === "caja") {
           s = addCash(s, { companyId: cid, date: credit.startDate, time: "17:00", direction: "salida", origin: "Desembolso", concept: `Desembolso ${key}`, party: client.name, reference: key, sourceType: "credit", sourceId: id, amountCents: credit.principalCents, operator: actor() });
+        }
+        // Express (TransCapital1): el préstamo en efectivo sale de la cuenta interna CAP (IdCuenta 1) como RETIRO.
+        const cap = conceptAccount(s, cid, "capital");
+        if (credit.channel === "efectivo" && input.cashDisbursement && cashMode(s, cid) === "cuentas" && cap) {
+          const l = bumpX(s, cid, "ledger");
+          s = { ...s, seq: l.seq, credits: s.credits.map((c) => (c.id === id ? { ...c, disbursementAccountId: cap } : c)) };
+          s = { ...s, ledgerMovements: [...(s.ledgerMovements ?? []), { id: `${IDP[cid]}lm${pad(l.n, 5)}`, companyId: cid, folio: `${prefix(s, cid)}-MV-${l.n}`, date: credit.startDate, time: nowTime(), type: "retiro", accountId: cap, method: "efectivo", reference: key, amountCents: credit.principalCents, concept: `Préstamo de capital ${key}`, party: client.name, status: "Emitido", category: "operativo", sourceType: "manual", operator: actor(), origin: "sistema" }] };
         }
         return audit(s, { companyId: cid, module: "Créditos", action: "Alta de crédito", folio: key, detail: `${credit.channel === "efectivo" ? "Efectivo" : "Transferencia"}`, result: "Éxito" });
       });
@@ -401,14 +554,14 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         if (cid === "consolidado") return rejected(s, "Inversiones", "Alta bloqueada en consolidado");
         const { n, seq } = bump(s, cid, "investor");
         id = `${IDP[cid]}iv${n}`;
-        const key = `${prefix(s, cid)}-IN-${pad(n, 3)}`;
+        const key = uniqueKey(s.investors, cid, (k) => `${prefix(s, cid)}-IN-${pad(k, 3)}`, n);
         const ns = { ...s, seq, investors: [...s.investors, { beneficiaries: [], documents: [], rfc: "Por capturar", curp: "Por capturar", ...v, id, key, companyId: cid, createdAt: CUTOFF }] };
         return audit(ns, { companyId: cid, module: "Inversiones", action: "Alta de inversionista", folio: key, detail: v.name, result: "Éxito" });
       });
       return id;
     },
 
-    addInvestment(v: Omit<Investment, "id" | "key" | "dueDate" | "companyId" | "investmentType"> & { investmentType?: string }, accountId?: string, reference?: string): string {
+    addInvestment(v: Omit<Investment, "id" | "key" | "dueDate" | "companyId" | "investmentType"> & { investmentType?: string; legacyKey?: string }, accountId?: string, reference?: string): string {
       let id = "";
       set((s0) => {
         let s = s0;
@@ -417,18 +570,26 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         const err = guard(investor.companyId);
         if (err) return rejected(s, "Inversiones", err);
         const cid = investor.companyId;
+        const { legacyKey, ...vv } = v;
+        v = vv;
+        const lk = legacyKey?.trim().toUpperCase();
+        if (lk && (!LEGACY_KEY.test(lk) || keyTaken(s.investments, cid, lk))) return rejected(s, "Inversiones", lk && LEGACY_KEY.test(lk) ? `La clave ${lk} ya existe en la empresa` : "Clave de inversión inválida");
+        if (v.relatedInvestmentId && !s.investments.some((x) => x.id === v.relatedInvestmentId && x.investorId === v.investorId)) return rejected(s, "Inversiones", "La inversión relacionada no es del mismo inversionista");
+        const viaAccounts = v.channel === "efectivo" && cashMode(s, cid) === "cuentas";
+        if (v.channel === "efectivo" && cashMode(s, cid) === "ninguno") return rejected(s, "Inversiones", "Efectivo no habilitado");
+        if (viaAccounts) accountId = conceptAccount(s, cid, "capital"); // Express TransCapital2: DEPOSITO en la cuenta 1
         const a1 = bump(s, cid, "investment");
         s = { ...s, seq: a1.seq };
         const a2 = bump(s, cid, "invMov");
         s = { ...s, seq: a2.seq };
         id = `${IDP[cid]}in${pad(a1.n, 2)}`;
-        const key = `${prefix(s, cid)}-INV-${pad(a1.n, 3)}`;
+        const key = lk || uniqueKey(s.investments, cid, (k) => `${prefix(s, cid)}-INV-${pad(k, 3)}`, a1.n);
         const inv: Investment = { investmentType: "Inversión a plazo", ...v, id, key, companyId: cid, dueDate: addMonths(v.startDate, v.term), demo: true, scheduleReview: { status: "Pendiente de validar", rules: pendingInvestmentRules(v.frequency), generatedBy: actor(), generatedAt: nowStamp() } };
         const acc = s.accounts.find((x) => x.id === accountId && x.companyId === cid);
-        const mv: InvestmentMovement = { id: `${IDP[cid]}im${pad(a2.n, 3)}`, companyId: cid, folio: `${prefix(s, cid)}-MI-${a2.n}`, investmentId: id, type: "Aportación", recordedAt: CUTOFF, paidAt: v.startDate, amountCents: v.principalCents, method: v.channel, accountId: acc?.id, bank: s.banks.find((b) => b.id === acc?.bankId)?.name, reference, status: "Emitido", notes: "Inversión recibida (simulación)" };
+        const mv: InvestmentMovement = { id: `${IDP[cid]}im${pad(a2.n, 3)}`, companyId: cid, folio: `${prefix(s, cid)}-MI-${a2.n}`, investmentId: id, type: "Aportación", recordedAt: CUTOFF, paidAt: v.startDate, amountCents: v.principalCents, method: v.channel, accountId: acc?.id, bank: s.banks.find((b) => b.id === acc?.bankId)?.name, reference, status: "Emitido", notes: viaAccounts ? "Inversión de capital recibida en efectivo (cuenta interna CAP)" : "Inversión recibida" };
         s = { ...s, investments: [...s.investments, inv], investmentMovements: [...s.investmentMovements, mv] };
-        if (v.channel === "efectivo") s = addCash(s, { companyId: cid, date: v.startDate, time: "17:20", direction: "entrada", origin: "Inversión", concept: `Aportación ${key}`, party: investor.name, reference: mv.folio, sourceType: "investmentMovement", sourceId: mv.id, amountCents: v.principalCents, operator: actor() });
-        return audit(s, { companyId: cid, module: "Inversiones", action: "Alta de inversión", folio: key, detail: v.channel === "efectivo" ? "Recibida en efectivo" : "Recibida por transferencia", result: "Éxito" });
+        if (v.channel === "efectivo" && !viaAccounts) s = addCash(s, { companyId: cid, date: v.startDate, time: "17:20", direction: "entrada", origin: "Inversión", concept: `Aportación ${key}`, party: investor.name, reference: mv.folio, sourceType: "investmentMovement", sourceId: mv.id, amountCents: v.principalCents, operator: actor() });
+        return audit(s, { companyId: cid, module: "Inversiones", action: "Alta de inversión", folio: key, detail: `${v.channel === "efectivo" ? (viaAccounts ? "Recibida en efectivo (cuenta interna)" : "Recibida en efectivo") : "Recibida por transferencia"}${v.relatedInvestmentId ? ` · reinversión de ${s.investments.find((x) => x.id === v.relatedInvestmentId)?.key}` : ""}`, result: "Éxito" });
       });
       return id;
     },
@@ -466,12 +627,19 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           }
         }
         const investor = s.investors.find((x) => x.id === inv.investorId)!;
+        const im = cashMode(s, cid);
+        if (v.method === "efectivo" && im === "ninguno") {
+          result = { ok: false, reason: "La empresa no tiene habilitado el efectivo." };
+          return rejected(s, "Inversiones", "Efectivo no habilitado");
+        }
+        // Express (TransPagoSaldo2): en efectivo, los rendimientos salen de la cuenta REND y el capital de CAP.
+        if (v.method === "efectivo" && im === "cuentas") v = { ...v, accountId: conceptAccount(s, cid, v.type === "Rendimiento" ? "rendimiento" : "capital") };
         const { n, seq } = bump(s, cid, "invMov");
         const id = `${IDP[cid]}im${pad(n, 3)}`;
         const acc = s.accounts.find((x) => x.id === v.accountId && x.companyId === cid);
         const mv: InvestmentMovement = { id, companyId: cid, folio: `${prefix(s, cid)}-MI-${n}`, investmentId: v.investmentId, type: v.type, recordedAt: CUTOFF, paidAt: v.paidAt, dueDate: v.dueDate, amountCents: v.amountCents, grossCents: v.grossCents, vatCents: v.vatCents, withholdingCents: v.withholdingCents, method: v.method, accountId: acc?.id, bank: s.banks.find((b) => b.id === acc?.bankId)?.name, reference: v.reference, status: "Emitido", notes: v.notes };
         s = { ...s, seq, investmentMovements: [...s.investmentMovements, mv], documents: [{ id: `recibo-inversion--${id}`, companyId: cid, type: "recibo-inversion", sourceId: id, date: v.paidAt, version: "v1.0", status: "Generado" }, ...s.documents] };
-        if (v.method === "efectivo") {
+        if (v.method === "efectivo" && im === "caja") {
           s = addCash(s, { companyId: cid, date: v.paidAt, time: "17:30", direction: v.type === "Aportación" ? "entrada" : "salida", origin: v.type === "Aportación" ? "Inversión" : v.type === "Rendimiento" ? "Rendimiento" : "Retiro", concept: `${v.type} ${inv.key}`, party: investor.name, reference: mv.folio, sourceType: "investmentMovement", sourceId: id, amountCents: v.amountCents, operator: actor() });
         }
         result = { ok: true, id };
@@ -509,12 +677,32 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           result = { ok: false, reason: "Corte no disponible en este contexto." };
           return s;
         }
-        const others = s.cashCuts.filter((c) => !(c.date === date && c.companyId === cid));
+        if (s.cashCuts.some((c) => c.date === date && c.companyId === cid)) {
+          result = { ok: false, reason: "Ya existe un corte de caja para esa fecha." };
+          return rejected(s, "Caja", "Corte duplicado");
+        }
+        if (date > CUTOFF) {
+          result = { ok: false, reason: "No se puede registrar un corte de una fecha futura." };
+          return s;
+        }
+        // El saldo inicial, las entradas, las salidas y el esperado se calculan con los datos del servidor:
+        // los importes que envía el navegador sólo se usan para detectar que la pantalla estaba desactualizada.
+        const day = companyCashDay(s, cid, date);
+        if ((expectedCents != null && expectedCents !== day.expected) || (openingCents != null && openingCents !== day.opening)) {
+          result = { ok: false, reason: `Los saldos de la pantalla no coinciden con los registrados (esperado ${fmt(day.expected)}). Recarga la página.` };
+          return rejected(s, "Caja", "Corte con saldos desactualizados");
+        }
+        if (countedCents !== day.expected && notes.trim().length < 5) {
+          result = { ok: false, reason: "Hay diferencia entre lo contado y lo esperado: escribe una observación (mínimo 5 caracteres)." };
+          return rejected(s, "Caja", "Corte con diferencia sin observación");
+        }
+        expectedCents = day.expected;
+        openingCents = day.opening;
         const id = `cc-${cid}-${date}`;
-        const ns = { ...s, cashCuts: [...others, { id, companyId: cid, date, countedCents, expectedCents, openingCents, status: "Cerrado" as const, operator: actor(), notes }].sort((a, b) => a.date.localeCompare(b.date)) };
+        const ns = { ...s, cashCuts: [...s.cashCuts, { id, companyId: cid, date, countedCents, expectedCents, openingCents, status: "Cerrado" as const, operator: actor(), notes: notes.trim() }].sort((a, b) => a.date.localeCompare(b.date)) };
         result = { ok: true, id };
         const withDoc = { ...ns, documents: [{ id: `corte-caja--${cid}~${date}`, companyId: cid, type: "corte-caja" as const, sourceId: `${cid}~${date}`, date, version: "v1.0", status: "Generado" as const }, ...ns.documents.filter((d) => d.id !== `corte-caja--${cid}~${date}`)] };
-        return audit(withDoc, { companyId: cid, module: "Caja", action: "Corte diario", folio: `CC-${date.replace(/-/g, "")}`, detail: "Corte de caja registrado", result: "Éxito" });
+        return audit(withDoc, { companyId: cid, module: "Caja", action: "Corte diario", folio: `CC-${date.replace(/-/g, "")}`, detail: `Esperado ${fmt(expectedCents)} · contado ${fmt(countedCents)} · diferencia ${fmt(countedCents - expectedCents)}`, result: "Éxito" });
       });
       return result;
     },
@@ -1264,6 +1452,197 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         const tpl: DocTemplate = { id, companyId: t.companyId, type: t.type, title: t.title, version, status: t.status, body: t.body, requiredFields: t.requiredFields, updatedAt: nowStamp(), updatedBy: actor() };
         result = { ok: true, id };
         return audit({ ...s, templates: [...(s.templates ?? []), tpl] }, { companyId: t.companyId === "ambas" ? "sistema" : t.companyId, module: "Plantillas", action: "Versión de plantilla", folio: id, detail: `${TEMPLATE_LABEL[t.type]} · v${version} · ${t.status}`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /**
+     * Modificar.Cliente (Express abre Clientes1 en modo edición): corrige o completa los datos de la persona.
+     * No toca créditos, saldos ni movimientos. Los datos que no se tenían al dar de alta pueden capturarse después.
+     */
+    updateClient(id: string, patch: Partial<Client>): WriteResult {
+      return updatePerson("client", id, patch as Record<string, unknown>);
+    },
+
+    /** Modificar.Inversor (Express abre Inversores1 en modo edición): datos personales, contacto, domicilio, actividad y beneficiarios. */
+    updateInvestor(id: string, patch: Partial<Investor>): WriteResult {
+      return updatePerson("investor", id, patch as Record<string, unknown>);
+    },
+
+    /** Datos administrativos de una inversión (no cambia importes ni calendario). */
+    updateInvestment(id: string, patch: Partial<Pick<Investment, "key" | "notes" | "notesOps" | "advisor" | "promoterId" | "channel" | "relatedInvestmentId">>): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s0) => {
+        const s = s0;
+        const inv = s.investments.find((x) => x.id === id);
+        if (!inv) {
+          result = { ok: false, reason: "Inversión inexistente" };
+          return s;
+        }
+        const g = guard(inv.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Inversiones", g);
+        }
+        const allowed = ["key", "notes", "notesOps", "advisor", "promoterId", "channel", "relatedInvestmentId"] as const;
+        const clean: Record<string, unknown> = {};
+        for (const k of allowed) if (k in patch && patch[k] !== undefined) clean[k] = typeof patch[k] === "string" ? (patch[k] as string).trim() : patch[k];
+        if (clean.key !== undefined) {
+          const k = String(clean.key).toUpperCase();
+          if (!LEGACY_KEY.test(k) || keyTaken(s.investments, inv.companyId, k, inv.id)) {
+            result = { ok: false, reason: LEGACY_KEY.test(k) ? `La clave ${k} ya existe en la empresa.` : "Clave inválida." };
+            return rejected(s, "Inversiones", "Clave de inversión inválida o repetida");
+          }
+          clean.key = k;
+        }
+        if (clean.relatedInvestmentId && (clean.relatedInvestmentId === inv.id || !s.investments.some((x) => x.id === clean.relatedInvestmentId && x.investorId === inv.investorId))) {
+          result = { ok: false, reason: "La inversión relacionada debe ser otra inversión del mismo inversionista." };
+          return s;
+        }
+        if (clean.channel === "efectivo" && cashMode(s, inv.companyId) === "ninguno") {
+          result = { ok: false, reason: "La empresa no tiene habilitado el efectivo." };
+          return s;
+        }
+        const changed = changedFields(inv as unknown as Record<string, unknown>, clean);
+        if (!changed.length) {
+          result = { ok: false, reason: "No hay cambios que guardar." };
+          return s;
+        }
+        const detail = changed.map((k) => `${k}: ${String((inv as unknown as Record<string, unknown>)[k] ?? "—").slice(0, 40)} → ${String(clean[k] ?? "—").slice(0, 40)}`).join("; ");
+        const ns = { ...s, investments: s.investments.map((x) => (x.id === id ? { ...x, ...clean, updatedAt: nowStamp() } : x)) };
+        result = { ok: true, id };
+        return audit(ns, { companyId: inv.companyId, module: "Inversiones", action: "Inversión modificada (datos administrativos)", folio: String(clean.key ?? inv.key), detail: detail.slice(0, 480), result: "Éxito" });
+      });
+      return result;
+    },
+
+    /**
+     * Modificación controlada de condiciones financieras de una inversión. Sólo procede si no hay rendimientos,
+     * retiros ni calendario histórico de Express: no se recalculan pagos ya hechos. El capital no se cambia si la
+     * aportación ya está registrada (eso duplicaría o descuadraría el dinero recibido). Requiere permiso de autorizar.
+     */
+    updateInvestmentTerms(id: string, patch: Partial<Pick<Investment, "principalCents" | "rate" | "term" | "startDate" | "firstPaymentDate" | "frequency">>, reason: string): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s0) => {
+        const s = s0;
+        const inv = s.investments.find((x) => x.id === id);
+        if (!inv) {
+          result = { ok: false, reason: "Inversión inexistente" };
+          return s;
+        }
+        const g = guard(inv.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Inversiones", g);
+        }
+        if ((reason ?? "").trim().length < 5) {
+          result = { ok: false, reason: "Indica el motivo del cambio (mínimo 5 caracteres)." };
+          return s;
+        }
+        const movs = s.investmentMovements.filter((m) => m.investmentId === id && m.status === "Emitido");
+        if (movs.some((m) => m.type !== "Aportación")) {
+          result = { ok: false, reason: "La inversión ya tiene rendimientos o retiros registrados: sus condiciones no se modifican para no alterar pagos históricos." };
+          return rejected(s, "Inversiones", "Cambio de condiciones con pagos registrados");
+        }
+        if (inv.schedule?.some((r) => r.docId)) {
+          result = { ok: false, reason: "La inversión conserva el calendario histórico de Express; sus condiciones no se modifican aquí." };
+          return rejected(s, "Inversiones", "Cambio de condiciones con calendario histórico");
+        }
+        if (patch.principalCents !== undefined && patch.principalCents !== inv.principalCents && movs.some((m) => m.type === "Aportación")) {
+          result = { ok: false, reason: "El capital ya se recibió (aportación registrada): no se cambia desde aquí para no duplicar ni descuadrar el dinero." };
+          return rejected(s, "Inversiones", "Cambio de capital con aportación registrada");
+        }
+        const allowed = ["principalCents", "rate", "term", "startDate", "firstPaymentDate", "frequency"] as const;
+        const clean: Record<string, unknown> = {};
+        for (const k of allowed) if (k in patch && patch[k] !== undefined) clean[k] = patch[k];
+        const changed = changedFields(inv as unknown as Record<string, unknown>, clean);
+        if (!changed.length) {
+          result = { ok: false, reason: "No hay cambios que guardar." };
+          return s;
+        }
+        const next = { ...inv, ...clean } as Investment;
+        if (!(next.principalCents > 0) || !(next.term > 0) || !(next.rate.value >= 0)) {
+          result = { ok: false, reason: "Capital y plazo deben ser mayores a cero." };
+          return s;
+        }
+        const detail = changed.map((k) => `${k}: ${JSON.stringify((inv as unknown as Record<string, unknown>)[k] ?? null)} → ${JSON.stringify(clean[k])}`).join("; ");
+        const upd: Investment = { ...next, dueDate: addMonths(next.startDate, next.term), updatedAt: nowStamp(), scheduleReview: { status: "Pendiente de validar", rules: pendingInvestmentRules(next.frequency), generatedBy: actor(), generatedAt: nowStamp(), notes: `Condiciones modificadas: ${reason.trim()}` } };
+        const ns = { ...s, investments: s.investments.map((x) => (x.id === id ? upd : x)) };
+        result = { ok: true, id };
+        return audit(ns, { companyId: inv.companyId, module: "Inversiones", action: "Condiciones de inversión modificadas", folio: inv.key, detail: `${reason.trim()} · ${detail}`.slice(0, 480), result: "Éxito" });
+      });
+      return result;
+    },
+
+    /** Modificar.Credito: datos administrativos del expediente (clave de Express, forma de pago habitual, promotores y notas). */
+    updateCredit(id: string, patch: { key?: string; channel?: PaymentMethod; promoterIds?: string[]; notesGeneral?: string; notesCollection?: string; fixedConditions?: string; paymentDay?: number }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s0) => {
+        const s = s0;
+        const cr = s.credits.find((x) => x.id === id);
+        if (!cr) {
+          result = { ok: false, reason: "Crédito inexistente" };
+          return s;
+        }
+        const g = guard(cr.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Créditos", g);
+        }
+        const clean: Partial<Credit> = {};
+        const changed: string[] = [];
+        if (patch.key !== undefined && patch.key.trim().toUpperCase() !== cr.key.toUpperCase()) {
+          const k = patch.key.trim().toUpperCase();
+          if (!LEGACY_KEY.test(k) || keyTaken(s.credits, cr.companyId, k, cr.id)) {
+            result = { ok: false, reason: LEGACY_KEY.test(k) ? `La clave ${k} ya existe en la empresa.` : "Clave inválida." };
+            return rejected(s, "Créditos", "Clave de expediente inválida o repetida");
+          }
+          clean.key = k;
+          changed.push(`clave: ${cr.key} → ${k}`);
+        }
+        if (patch.channel && patch.channel !== cr.channel) {
+          if (patch.channel === "efectivo" && cashMode(s, cr.companyId) === "ninguno") {
+            result = { ok: false, reason: "La empresa no tiene habilitado el efectivo." };
+            return s;
+          }
+          clean.channel = patch.channel;
+          changed.push(`forma de pago: ${cr.channel} → ${patch.channel}`);
+        }
+        if (patch.promoterIds && JSON.stringify(patch.promoterIds) !== JSON.stringify(cr.promoterIds)) {
+          if (patch.promoterIds.some((p) => !s.promoters.some((x) => x.id === p && x.companyId === cr.companyId))) {
+            result = { ok: false, reason: "Promotor inexistente en la empresa." };
+            return s;
+          }
+          clean.promoterIds = patch.promoterIds;
+          changed.push("promotores");
+        }
+        if (patch.paymentDay !== undefined && patch.paymentDay !== cr.paymentDay) {
+          if (!(patch.paymentDay >= 1 && patch.paymentDay <= 31)) {
+            result = { ok: false, reason: "Día de pago inválido." };
+            return s;
+          }
+          clean.paymentDay = patch.paymentDay;
+          changed.push(`día de pago: ${cr.paymentDay ?? "—"} → ${patch.paymentDay}`);
+        }
+        if (patch.fixedConditions !== undefined && patch.fixedConditions.trim() !== (cr.fixedConditions ?? "")) {
+          clean.fixedConditions = patch.fixedConditions.trim();
+          changed.push("condiciones fijas (texto)");
+        }
+        if (patch.notesGeneral !== undefined && patch.notesGeneral.trim() !== cr.notesGeneral.text) {
+          clean.notesGeneral = { text: patch.notesGeneral.trim(), author: actor(), date: CUTOFF };
+          changed.push("observaciones generales");
+        }
+        if (patch.notesCollection !== undefined && patch.notesCollection.trim() !== cr.notesCollection.text) {
+          clean.notesCollection = { text: patch.notesCollection.trim(), author: actor(), date: CUTOFF };
+          changed.push("observaciones de cobranza");
+        }
+        if (!changed.length) {
+          result = { ok: false, reason: "No hay cambios que guardar." };
+          return s;
+        }
+        const ns = { ...s, credits: s.credits.map((x) => (x.id === id ? { ...x, ...clean } : x)) };
+        result = { ok: true, id };
+        return audit(ns, { companyId: cr.companyId, module: "Créditos", action: "Crédito modificado (datos administrativos)", folio: clean.key ?? cr.key, detail: changed.join("; ").slice(0, 480), result: "Éxito" });
       });
       return result;
     },

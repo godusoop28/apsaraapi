@@ -3,7 +3,7 @@
  * Los datos operativos (clientes, créditos, cobros, inversiones…) viven en la base de datos
  * y se obtienen de la API.
  */
-import type { CatalogItem, CatalogName, CompanyProfile, PermissionAction, PermissionMatrix, Role } from "./types";
+import type { CatalogItem, CatalogName, CompanyId, CompanyProfile, PermissionAction, PermissionMatrix, Role } from "./types";
 
 /** Inicio del historial de caja mostrado por omisión. */
 export const CASH_HISTORY_START = "2020-01-01";
@@ -29,6 +29,7 @@ export const COMPANIES: CompanyProfile[] = [
     shortName: "ASHIR",
     folioPrefix: "AS",
     cashEnabled: false,
+    cashViaAccounts: true,
     taxFieldsEnabled: false,
     withholdingFieldsEnabled: false,
     demoVatPct: null,
@@ -38,6 +39,18 @@ export const COMPANIES: CompanyProfile[] = [
     notes: "Según la base Access: cobros en efectivo, sin IVA ni retención capturados.",
   },
 ];
+
+/**
+ * Cuentas internas por concepto de Express (DetalleBancos, banco interno «<EMPRESA> MATRIZ»), comprobadas en los datos:
+ * DetalleDocumentos.IdCuenta1/IdCuenta2/IdCuenta3 y DetallePagos.IdCuenta1 de APSARA.mdb y ASHIR.mdb.
+ *   CAPITAL → 1 (CAP) · INT MES → 2 (ORD), su moratorio → 3 (MOR), su IVA → 8 (IVA, sólo APSARA) · GTOS → 4 · GPS → 5
+ *   Desembolso (TransCapital1) y aportación de inversión (TransCapital2) → 1 · rendimientos → 7 (APSARA) / 13 (ASHIR).
+ * El número es el IdCuenta de Access; la cuenta del sistema se localiza por legacyId dentro de la misma empresa.
+ */
+export const CONCEPT_ACCOUNTS: Record<CompanyId, Record<"capital" | "interes" | "moratorio" | "iva" | "gastos" | "gps" | "rendimiento", number | null>> = {
+  apsara: { capital: 1, interes: 2, moratorio: 3, iva: 8, gastos: 4, gps: 5, rendimiento: 7 },
+  ashir: { capital: 1, interes: 2, moratorio: 3, iva: null, gastos: 4, gps: 5, rendimiento: 13 },
+};
 
 export const ROLES: Role[] = ["Administrador", "Dirección", "Operación de créditos", "Cobranza", "Inversiones", "Tesorería", "Consulta"];
 export const PERMISSION_MODULES = ["Panel ejecutivo", "Clientes", "Créditos", "Garantías", "Cobranza", "Gastos y gestiones", "Inversiones", "Tesorería", "Conciliación bancaria", "Caja", "Documentos", "Plantillas", "Reportes", "Notificaciones", "Catálogos", "Usuarios y permisos", "Migración"];
@@ -126,4 +139,14 @@ export function baseCatalogs(): Pick<Record<CatalogName, CatalogItem[]>, "empres
       { id: "tg-otr", companyId: "ambas", key: "OTR", name: "Otro (prendaria, joyería…)", status: "Activo", notes: "" },
     ],
   };
+}
+
+/** Cómo opera el efectivo una empresa: caja física con corte, cuentas internas por concepto (Express ASHIR) o sin efectivo. */
+export type CashMode = "caja" | "cuentas" | "ninguno";
+export function cashModeOf(p?: Pick<CompanyProfile, "id" | "cashEnabled" | "cashViaAccounts"> | null): CashMode {
+  if (!p) return "ninguno";
+  if (p.cashEnabled) return "caja";
+  // Los perfiles guardados antes de este cambio no traen el campo: se toma el de la configuración base.
+  const via = p.cashViaAccounts ?? COMPANIES.find((c) => c.id === p.id)?.cashViaAccounts;
+  return via ? "cuentas" : "ninguno";
 }

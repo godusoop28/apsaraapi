@@ -110,7 +110,7 @@ export interface Debt {
   interestFuture: number;
   /** Moratorios registrados pendientes. */
   late: number;
-  /** Moratorio estimado con la regla identificada en Access (SaldoVenc × tasa moratoria tras 10 días). No se suma al adeudo. */
+  /** Obsoleto: el moratorio calculado con la regla de Express ya se incluye en `late`. Se conserva en 0 por compatibilidad. */
   lateEstimated: number;
   /** Gastos y gestiones pendientes de recuperar. */
   expenses: number;
@@ -123,18 +123,61 @@ export interface Debt {
 
 const zeroDebt = (): Debt => ({ capital: 0, interest: 0, interestFuture: 0, late: 0, lateEstimated: 0, expenses: 0, other: 0, vat: 0, total: 0 });
 
-/** Días de gracia antes de considerar moratorio (consulta DetalleSaldosX: Vencimiento + 10). */
+/** Días de gracia antes de considerar moratorio (consulta DetalleSaldosX: Vencimiento + 10, igual en APSARA y ASHIR). */
 export const LATE_GRACE_DAYS = 10;
+/** Saldo mínimo considerado pendiente en DetalleSaldosX (Importe − PagoSaldo ≥ 0.5). */
+export const MIN_PENDING_CENTS = 50;
+/**
+ * Días tras el vencimiento para contar una partida en «Saldo vencido» (DetalleSaldosX.SaldoVenc):
+ * APSARA usa Date() > Vencimiento + 10; ASHIR usa Date() > Vencimiento.
+ */
+export const OVERDUE_GRACE_DAYS: Record<string, number> = { apsara: 10, ashir: 0 };
+
+/** Tasa moratoria (%) de una partida: la de la partida (DetalleDocumentos.IntMoratorio) o, en interés sin dato, la del crédito. */
+export function lateRateOf(r: Installment, credit: Pick<Credit, "lateRate">): number {
+  if (r.lateRatePct != null) return r.lateRatePct;
+  if (r.kind !== "interes") return 0; // En Express CAPITAL, GPS y GTOS no tienen IntMoratorio.
+  return credit.lateRate.period === "mensual" ? credit.lateRate.value : credit.lateRate.value / 12;
+}
+
+export interface LateFee {
+  /** Moratorio vigente de la partida. */
+  cents: number;
+  /** registrado = SaldoMorat que quedó de un cobro anterior; calculado = saldo × tasa (regla de Express); ninguno. */
+  source: "registrado" | "calculado" | "ninguno";
+  ratePct: number;
+  /** Días transcurridos desde el vencimiento. */
+  days: number;
+  /** Saldo de la partida sobre el que se calcula. */
+  base: number;
+}
+
+/**
+ * Moratorio de una partida según la consulta DetalleSaldosX de Express (APSARA.mdb y ASHIR.mdb):
+ *   Morat = SaldoMorat del último cobro EMITIDO, si es > 0;
+ *           si no, (Importe − PagoSaldo) × IntMoratorio cuando Date() > Vencimiento + 10 y el saldo es ≥ $0.50.
+ * Es un cargo único sobre el saldo (no se acumula por día ni por mes). El SaldoMorat se representa con
+ * lateFeeCents − lateFeePaidCents (moratorio asentado menos pagado).
+ */
+export function lateFeeDue(r: Installment, credit: Pick<Credit, "lateRate">, asOf: string = CUTOFF): LateFee {
+  const ratePct = lateRateOf(r, credit);
+  const days = Math.max(0, diffDays(asOf, r.dueDate));
+  const pend = balanceOf(r);
+  const reg = lateOf(r);
+  if (reg > 0) return { cents: reg, source: "registrado", ratePct, days, base: pend };
+  if (!isCancelledExpense(r) && pend >= MIN_PENDING_CENTS && days > LATE_GRACE_DAYS && ratePct > 0) return { cents: Math.round((pend * ratePct) / 100), source: "calculado", ratePct, days, base: pend };
+  return { cents: 0, source: "ninguno", ratePct, days, base: pend };
+}
 
 /**
  * Posición del crédito según la consulta `ConCliente` de Access (sobre `DetalleSaldosX`):
  * - SaldoCapital = Σ CAPITAL (Importe − PagoSaldo)
- * - SaldoVenc    = Σ INT MES vencidos (Date() > Vencimiento) con saldo ≥ $0.50
+ * - SaldoVenc    = Σ INT MES vencidos (ASHIR: Date() > Vencimiento; APSARA: Date() > Vencimiento + 10) con saldo ≥ $0.50
  * - Moratorios   = Σ INT MES: SaldoMorat si existe; si no, saldo × IntMoratorio cuando Date() > Vencimiento + 10 y saldo ≥ $0.50
  * - PagoPend     = SaldoVenc + Moratorios
  * - PagoLiquid   = SaldoCapital + SaldoVenc + Moratorios
  * - Aforo        = Σ valor de garantías ÷ PagoLiquid (consulta ConCliente1)
- * Los créditos CANCELADO no cuentan. Los moratorios calculados por la regla son una estimación de Access, no un cargo registrado.
+ * Los créditos CANCELADO no cuentan. Los moratorios (registrados + calculados con lateFeeDue) forman parte del pago, como en Express.
  */
 export interface AccessPosition {
   saldoCapital: number;
@@ -147,16 +190,17 @@ export interface AccessPosition {
 export function accessPosition(summary: CreditSummary): AccessPosition {
   const p: AccessPosition = { saldoCapital: 0, saldoVenc: 0, moratoriosRegistrados: 0, moratoriosCalculados: 0, pagoPend: 0, pagoLiquid: 0 };
   if (summary.credit.closedStatus === "Cancelado") return p;
-  const lateRate = summary.credit.lateRate.period === "mensual" ? summary.credit.lateRate.value : summary.credit.lateRate.value / 12;
+  const grace = OVERDUE_GRACE_DAYS[summary.credit.companyId] ?? 0;
   for (const r of summary.rows) {
     const bal = balanceOf(r);
     if (r.kind === "capital") p.saldoCapital += bal;
     else if (r.kind === "interes") {
-      const pend = bal >= 50 ? bal : 0;
-      if (pend && r.dueDate < CUTOFF) p.saldoVenc += pend;
-      if (lateOf(r) > 0) p.moratoriosRegistrados += lateOf(r);
-      else if (pend && diffDays(CUTOFF, r.dueDate) > LATE_GRACE_DAYS) p.moratoriosCalculados += Math.round((pend * lateRate) / 100);
+      const pend = bal >= MIN_PENDING_CENTS ? bal : 0;
+      if (pend && diffDays(CUTOFF, r.dueDate) > grace) p.saldoVenc += pend;
     }
+    const lf = lateFeeDue(r, summary.credit);
+    if (lf.source === "registrado") p.moratoriosRegistrados += lf.cents;
+    else if (lf.source === "calculado") p.moratoriosCalculados += lf.cents;
   }
   const mor = p.moratoriosRegistrados + p.moratoriosCalculados;
   p.pagoPend = p.saldoVenc + mor;
@@ -169,7 +213,6 @@ export const accessAforo = (guaranteeValue: number, pagoLiquid: number): number 
 export function creditDebt(summary: CreditSummary): Debt {
   const d = zeroDebt();
   if (summary.credit.closedStatus) return d;
-  const lateRate = summary.credit.lateRate.period === "mensual" ? summary.credit.lateRate.value : summary.credit.lateRate.value / 12;
   for (const r of summary.rows) {
     if (isCancelledExpense(r)) continue;
     const bal = balanceOf(r);
@@ -178,10 +221,9 @@ export function creditDebt(summary: CreditSummary): Debt {
     else if (r.kind === "interes") {
       if (exigible) d.interest += bal;
       else d.interestFuture += bal;
-      if (bal >= 50 && diffDays(CUTOFF, r.dueDate) > LATE_GRACE_DAYS && lateOf(r) === 0) d.lateEstimated += Math.round((bal * lateRate) / 100);
     } else if (isExpenseKind(r.kind)) d.expenses += bal;
     else if (exigible) d.other += bal;
-    d.late += lateOf(r);
+    d.late += lateFeeDue(r, summary.credit).cents;
     if (r.kind !== "capital" && (exigible || isExpenseKind(r.kind))) d.vat += vatOf(r);
   }
   d.total = d.capital + d.interest + d.late + d.expenses + d.other + d.vat;
@@ -627,9 +669,12 @@ export function accountMovements(s: DemoState, accountId: string): AccountMoveme
   // Las salidas de gastos recuperables pagadas por transferencia se registran como movimiento del libro
   // (ledger) vinculado al gasto: se cuentan una sola vez, por esa vía.
   for (const c of s.collections) {
-    if (c.accountId !== accountId) continue;
+    // Efectivo sin caja física (Express): el cobro se reparte entre las cuentas internas por concepto.
+    const split = c.distribution?.length ? c.distribution.filter((d) => d.accountId === accountId).reduce((x, d) => x + d.cents, 0) : null;
+    if (split === null ? c.accountId !== accountId : split <= 0) continue;
     const cr = credits.get(c.creditId);
-    out.push({ type: "collection", id: c.id, date: c.paidAt, direction: "deposito", amountCents: collectionTotal(c), reference: c.reference ?? c.folio, label: `${c.folio} · ${cr?.key ?? ""}`, party: clients.get(cr?.clientId ?? "")?.name ?? "", status: isVoid(c.status) ? "Cancelado" : "Emitido" });
+    const parts = split === null ? "" : ` · ${[...new Set(c.distribution!.filter((d) => d.accountId === accountId).map((d) => d.part))].join(" + ")}`;
+    out.push({ type: "collection", id: c.id, date: c.paidAt, direction: "deposito", amountCents: split ?? collectionTotal(c), reference: c.reference ?? c.folio, label: `${c.folio} · ${cr?.key ?? ""}${parts}`, party: clients.get(cr?.clientId ?? "")?.name ?? "", status: isVoid(c.status) ? "Cancelado" : "Emitido" });
   }
   for (const m of s.investmentMovements) {
     if (m.accountId !== accountId) continue;

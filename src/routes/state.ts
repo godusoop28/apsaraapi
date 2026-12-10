@@ -3,7 +3,8 @@ import { z } from "zod";
 import { pool } from "../db";
 import type { CompanyContext } from "../domain/types";
 import { clientIp } from "../security/middleware";
-import { getState, hasPermission, HttpError, runAction, scopeForUser, stateVersion, visibleCompanies } from "../state/engine";
+import { auditModules, getState, hasPermission, HttpError, runAction, scopeForUser, scopeRows, stateVersion, visibleCompanies } from "../state/engine";
+import type { EntityKey } from "../state/tables";
 import { TABLES } from "../state/tables";
 
 export const state = Router();
@@ -27,8 +28,9 @@ state.post("/actions/:name", async (req, res, next) => {
     const body = actionBody.safeParse(req.body);
     if (!name.success || !body.success) return res.status(400).json({ error: "Solicitud inválida" });
     const out = await runAction(req.user!, body.data.company as CompanyContext, name.data, body.data.args, clientIp(req));
-    const allowed = new Set<string>(visibleCompanies(req.user!));
-    const upserts = Object.fromEntries(Object.entries(out.patch.upserts).map(([k, v]) => [k, (v ?? []).filter((x) => allowed.has(x.companyId))]));
+    // El parche de respuesta sigue las mismas reglas de lectura que GET /api/state.
+    const s = await getState();
+    const upserts = Object.fromEntries(Object.entries(out.patch.upserts).map(([k, v]) => [k, scopeRows(s, req.user!, k as EntityKey, (v ?? []) as { companyId: string }[])]));
     res.json({ result: out.result, version: out.version, patch: { ...out.patch, upserts } });
   } catch (e) {
     if (e instanceof HttpError) return res.status(e.status).json({ error: e.message });
@@ -41,11 +43,13 @@ state.get("/audit", async (req, res, next) => {
   try {
     const q = z.object({ before: z.coerce.number().int().positive().optional(), limit: z.coerce.number().int().min(1).max(500).default(200) }).parse(req.query);
     const comps = visibleCompanies(req.user!);
+    const mods = auditModules(await getState(), req.user!.role);
     const r = await pool.query(
       `SELECT ord, id, at, actor, company_id, module, action, folio, detail, result FROM audit_events
         WHERE (company_id = ANY($1::text[]) OR company_id IN ('sistema','consolidado')) AND ($2::bigint IS NULL OR ord < $2)
+          AND ($4::text[] IS NULL OR module = ANY($4::text[]) OR actor = $5)
         ORDER BY ord DESC LIMIT $3`,
-      [comps, q.before ?? null, q.limit],
+      [comps, q.before ?? null, q.limit, mods, req.user!.name],
     );
     res.json({ events: r.rows });
   } catch (e) {

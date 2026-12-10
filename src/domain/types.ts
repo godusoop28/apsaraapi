@@ -22,6 +22,12 @@ export interface CompanyProfile {
   /** Prefijo de folios: evita que un folio de una empresa se use en otra. */
   folioPrefix: string;
   cashEnabled: boolean;
+  /**
+   * Efectivo sin caja física (comprobado en Express para ASHIR: todos sus Cobros, Pagos y Movimientos son EFECTIVO y se
+   * asientan en las cuentas internas por concepto —CAP, ORD, MOR, GTOS, GPS, REND…— del banco interno de la empresa,
+   * mediante las consultas TransPagoSaldo, TransPagoMorat, TransCapital1/2 y TransPagoSaldo2). No hay caja ni corte.
+   */
+  cashViaAccounts?: boolean;
   taxFieldsEnabled: boolean;
   withholdingFieldsEnabled: boolean;
   /** Factor ILUSTRATIVO definido por el usuario en catálogos. null = pendiente de validación (no se calcula). */
@@ -152,6 +158,9 @@ export interface Client extends Owned {
   notes: string;
   createdAt: string;
   demo?: boolean;
+  /** Clave anterior, si se corrigió una colisión de claves generadas en la migración. */
+  previousKey?: string;
+  updatedAt?: string;
 }
 
 /** Persona relacionada con un crédito. La equivalencia con los campos secundarios del legado queda pendiente. */
@@ -226,6 +235,8 @@ export interface Credit extends Owned {
   disbursementAccountId?: string;
   planCode: string;
   mode: PlanMode;
+  /** Capital en un solo pago al vencimiento (Express: concepto CAPITAL con NumPagos = 1 en DetalleClientes). No aplica a pago fijo. */
+  capitalAtMaturity?: boolean;
   creditType: string;
   startDate: string;
   firstDueDate?: string;
@@ -271,6 +282,8 @@ export interface Installment extends Owned {
   vatCents: number;
   vatPaidCents: number;
   paidAt?: string;
+  /** Tasa moratoria de la partida en % (Access: DetalleDocumentos.IntMoratorio). Si falta, se usa la del crédito en partidas de interés. */
+  lateRatePct?: number;
   /**
    * Datos del gasto o gestión recuperable. En Access los gastos son partidas de DetalleDocumentos
    * (GTOS…, GPS, COM APERTURA…) que se cobran con DetalleCobros: aquí se conserva esa misma estructura
@@ -362,6 +375,19 @@ export interface Allocation {
   toBalanceCents: number;
   toLateFeeCents: number;
   toVatCents?: number;
+  /**
+   * Moratorio que este cobro asentó en la partida (regla de Express: al capturar PagoMorat se guarda
+   * SaldoMorat = Morat − PagoMorat). Se descuenta si el cobro se revierte, para no duplicar moratorios.
+   */
+  lateAssessedCents?: number;
+}
+
+/** Parte de un cobro asentada en una cuenta interna por concepto (Express: IdCuenta1 saldo, IdCuenta2 moratorio, IdCuenta3 IVA). */
+export interface CollectionSplit {
+  accountId: string;
+  part: "saldo" | "moratorio" | "iva" | "otro";
+  concept: string;
+  cents: number;
 }
 
 export interface Collection extends Owned {
@@ -385,6 +411,8 @@ export interface Collection extends Owned {
   /** Reversión ficticia rastreable (no se borra el historial). */
   reversedAt?: string;
   reversalNote?: string;
+  /** Distribución por cuenta interna (efectivo sin caja física, como en Express). */
+  distribution?: CollectionSplit[];
 }
 
 /* ---------- Inversiones ---------- */
@@ -421,6 +449,12 @@ export interface Investor extends Owned {
   documents: ClientDocument[];
   notes: string;
   createdAt: string;
+  /** Status de Express (ACTIVO / INACTIVO…). */
+  status?: string;
+  sex?: string;
+  /** Clave anterior, si se corrigió una colisión de claves generadas en la migración. */
+  previousKey?: string;
+  updatedAt?: string;
 }
 
 export type InvestmentFrequency = "Mensual" | "Bimestral" | "Trimestral" | "Al vencimiento";
@@ -458,6 +492,9 @@ export interface Investment extends Owned {
   legacyStatus?: string;
   schedule?: InvestmentScheduleRow[];
   demo?: boolean;
+  /** Inversión anterior del mismo inversionista de la que proviene (reinversión registrada como nueva operación, como en Express). */
+  relatedInvestmentId?: string;
+  updatedAt?: string;
 }
 
 export type InvestmentMovementType = "Aportación" | "Rendimiento" | "Retiro de capital" | "Retiro total" | "Vencimiento" | "Renovación (pendiente)";

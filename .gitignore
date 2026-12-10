@@ -17,3 +17,6 @@ migracion*.json
 *.csv
 *.xlsx
 credenciales*
+
+# Planes de corrección generados desde Access (contienen importes)
+plan*.json

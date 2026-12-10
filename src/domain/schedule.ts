@@ -27,6 +27,8 @@ export function buildSchedule(opts: {
   concepts?: ScheduleConcept[];
   /** Factor ilustrativo definido por el usuario. null/undefined = no se calcula IVA. */
   vatPct?: number | null;
+  /** Capital al vencimiento (Express: CAPITAL con NumPagos = 1): un solo pago de capital en el último periodo. No aplica a pago fijo. */
+  capitalAtMaturity?: boolean;
 }): Installment[] {
   const { creditId, companyId, mode, principalCents: P, term: n, rate, startDate } = opts;
   const m = monthlyRate(rate);
@@ -61,7 +63,8 @@ export function buildSchedule(opts: {
   });
 
   let balance = P;
-  const equalCap = Math.floor(P / n);
+  const atMaturity = !!opts.capitalAtMaturity && mode !== "pago_fijo";
+  const equalCap = atMaturity ? 0 : Math.floor(P / n);
   const fixed = m === 0 ? P / n : (P * m) / (1 - Math.pow(1 + m, -n));
   for (let k = 1; k <= n; k++) {
     const due = dueOf(k);
@@ -79,7 +82,7 @@ export function buildSchedule(opts: {
     }
     interest = Math.round(interest);
     rows.push(mk(k, `Interés ${k}/${n}`, "interes", due, interest, "i", true));
-    rows.push(mk(k, `Capital ${k}/${n}`, "capital", due, capital, "c"));
+    if (!atMaturity || k === n) rows.push(mk(k, atMaturity ? "Capital al vencimiento" : `Capital ${k}/${n}`, "capital", due, capital, "c"));
     balance -= capital;
   }
   return rows;

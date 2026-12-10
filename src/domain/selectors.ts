@@ -354,6 +354,20 @@ export function dayCashSummary(s: DemoState, date: string) {
   return { opening, inC, outC, expected: opening + inC - outC, rows: day };
 }
 
+/**
+ * Resumen de caja de UNA empresa calculado con los datos del servidor (no con importes del navegador):
+ * saldo inicial = saldo de apertura de la empresa + movimientos anteriores al día; esperado = inicial + entradas − salidas.
+ */
+export function companyCashDay(s: Pick<DemoState, "cashMovements" | "cashOpening">, cid: CompanyId, date: string) {
+  const mine = s.cashMovements.filter((c) => c.companyId === cid);
+  const sign = (c: CashMovement) => (c.direction === "entrada" ? c.amountCents : -c.amountCents);
+  const opening = mine.filter((c) => c.date < date).reduce((b, c) => b + sign(c), s.cashOpening?.[cid] ?? 0);
+  const day = mine.filter((c) => c.date === date);
+  const inC = day.filter((c) => c.direction === "entrada").reduce((x, c) => x + c.amountCents, 0);
+  const outC = day.filter((c) => c.direction === "salida").reduce((x, c) => x + c.amountCents, 0);
+  return { opening, inC, outC, expected: opening + inC - outC, count: day.length };
+}
+
 /** Saldo de capital de la cartera al cierre de una fecha (para gráfica de evolución). */
 export function portfolioAt(s: DemoState, date: string, ctx: ContextFilter): number {
   let total = 0;
@@ -368,3 +382,13 @@ export function portfolioAt(s: DemoState, date: string, ctx: ContextFilter): num
   }
   return total;
 }
+
+/* ---------- Claves originales de Express ----------
+ * En Express la clave operativa (Clientes.Clave, p. ej. P0063; Inversores.Clave, p. ej. INVF0020) pertenece a cada
+ * EXPEDIENTE (crédito o inversión), no a la persona: una persona con varios créditos tiene varias claves. La persona
+ * sólo tiene IdEntidad (sin clave). Por eso la clave de persona del sistema (AS-C0001…) es interna y se muestran
+ * las claves de sus expedientes.
+ */
+const byKey = (a: string, b: string) => a.localeCompare(b, "es", { numeric: true });
+export const expedienteKeys = (s: Pick<DemoState, "credits">, clientId: string) => s.credits.filter((c) => c.clientId === clientId).map((c) => c.key).sort(byKey);
+export const investmentKeysOf = (s: Pick<DemoState, "investments">, investorId: string) => s.investments.filter((i) => i.investorId === investorId).map((i) => i.key).sort(byKey);
