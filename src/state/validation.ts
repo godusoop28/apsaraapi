@@ -16,6 +16,10 @@ const hhmm = z.string().regex(/^\d{2}:\d{2}$/, "Hora inválida");
 const cents = z.number().int().min(0).max(1e13);
 const method = z.enum(["efectivo", "transferencia"]);
 const rate = z.object({ value: z.number().min(0).max(1000), period: z.enum(["mensual", "anual"]) });
+/** Frecuencias de pago que se pueden capturar («Por confirmar» sólo existe para valores migrados de Access). */
+const frequency = z.enum(["Mensual", "Bimestral", "Trimestral", "Semestral", "Anual", "Al vencimiento", "Personalizada"]);
+const yieldApplication = z.object({ n: z.number().int().min(1).max(1200), cents: z.number().int().min(1).max(1e13), docId: optStr(80) }).strict();
+const requestId = z.string().min(8).max(80).regex(/^[A-Za-z0-9_.:-]+$/, "Identificador de solicitud inválido");
 
 /** Objeto libre pero acotado (perfiles de cliente/inversionista con datos anidados). */
 const bounded = z.record(z.string().max(60), z.unknown()).superRefine((v, ctx) => {
@@ -134,7 +138,8 @@ export const ACTIONS: Record<string, ActionSpec> = {
           term: z.number().int().min(1).max(600).optional(),
           startDate: isoDate.optional(),
           firstPaymentDate: isoDate.optional(),
-          frequency: z.enum(["Mensual", "Bimestral", "Trimestral", "Al vencimiento"]).optional(),
+          frequency: frequency.optional(),
+          frequencyMonths: z.number().int().min(1).max(12).optional(),
         })
         .strict(),
       str(1000),
@@ -179,7 +184,44 @@ export const ACTIONS: Record<string, ActionSpec> = {
         accountId: optStr(80),
         reference: optStr(200),
         notes: str(2000),
+        applications: z.array(yieldApplication).max(600).optional(),
+        requestId: requestId.optional(),
       }),
+    ]),
+  },
+  reinvestYields: {
+    module: "Inversiones",
+    perm: "registrar",
+    args: z.tuple([
+      z
+        .object({
+          investmentId: id,
+          effectiveDate: isoDate,
+          applications: z.array(yieldApplication).min(1).max(600),
+          reason: str(1000),
+          reference: optStr(200),
+          requestId,
+        })
+        .strict(),
+    ]),
+  },
+  modifyInvestmentConditions: {
+    module: "Inversiones",
+    perm: "autorizar",
+    args: z.tuple([
+      z
+        .object({
+          investmentId: id,
+          effectiveDate: isoDate,
+          rate: rate.optional(),
+          term: z.number().int().min(1).max(600).optional(),
+          frequency: frequency.optional(),
+          frequencyMonths: z.number().int().min(1).max(12).optional(),
+          reason: str(1000),
+          reference: optStr(200),
+          addendumId: optStr(120),
+        })
+        .strict(),
     ]),
   },
   addCashOperation: {

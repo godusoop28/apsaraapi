@@ -2,8 +2,20 @@ import { addMonths, CUTOFF, money, nowStamp, nowTime } from "./format";
 import { CONCEPT_ACCOUNTS, cashModeOf, COMPANIES } from "./config";
 import { accountMovements, isExpenseKind, lateFeeDue } from "./finance";
 import { bankFingerprint } from "./recon";
-import { buildSchedule, pendingCreditRules, pendingInvestmentRules } from "./schedule";
-import { balanceOf, collectionTotal, companyCashDay } from "./selectors";
+import { buildSchedule, pendingCreditRules, pendingInvestmentRules, recalcCreditInterest } from "./schedule";
+import {
+  balanceOf,
+  capitalSign,
+  collectionTotal,
+  companyCashDay,
+  frequencyStep,
+  investmentCapitalAt,
+  investmentCapitalMinFrom,
+  investmentSchedule,
+  isInvestmentBoundary,
+  isVoid,
+  type YieldRow,
+} from "./selectors";
 import { defaultTemplates, missingFields, pickTemplate, templateData, TEMPLATE_LABEL } from "./templates";
 import type {
   Allocation,
@@ -36,9 +48,14 @@ import type {
   ExtraConcept,
   Guarantee,
   Investment,
+  InvestmentCondition,
+  InvestmentFrequency,
   InvestmentMovement,
   InvestmentMovementType,
+  InvestmentTerms,
   Investor,
+  Rate,
+  YieldApplication,
   PaymentMethod,
   PermissionMatrix,
   RelatedPerson,
@@ -101,6 +118,33 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
     return make(n);
   };
   const LEGACY_KEY = /^[A-Za-z0-9][A-Za-z0-9.\-\/ ]{0,29}$/;
+  /**
+   * Siguiente clave con la nomenclatura de Access de la empresa (p. ej. P0139 o I0062 en ASHIR; PREF058 o INVF0052 en
+   * APSARA): prefijo más usado entre las claves existentes de la empresa, número mayor + 1 y el mismo ancho (conserva
+   * los ceros a la izquierda). No se cuenta el número de registros (hay claves eliminadas y no consecutivas). Las
+   * variantes «-1», «-2» (renovaciones) no cuentan como número nuevo. Si la empresa aún no tiene claves de Access se
+   * usa la nomenclatura del sistema.
+   */
+  const legacyStyleKey = (list: { companyId: string; key: string; id: string }[], cid: CompanyId, fallback: () => string): string => {
+    const stats = new Map<string, { count: number; max: number; widths: Map<number, number> }>();
+    for (const x of list) {
+      if (x.companyId !== cid) continue;
+      const m = /^([A-Z]+-?)(\d+)(?:-\d+)?$/.exec(x.key.trim().toUpperCase());
+      if (!m) continue;
+      const st = stats.get(m[1]) ?? { count: 0, max: 0, widths: new Map<number, number>() };
+      st.count++;
+      st.max = Math.max(st.max, Number(m[2]));
+      st.widths.set(m[2].length, (st.widths.get(m[2].length) ?? 0) + 1);
+      stats.set(m[1], st);
+    }
+    const best = [...stats.entries()].sort((a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0]))[0];
+    if (!best) return fallback();
+    const [pfx, st] = best;
+    const width = [...st.widths.entries()].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0][0];
+    let n = st.max + 1;
+    while (keyTaken(list, cid, `${pfx}${String(n).padStart(width, "0")}`)) n++;
+    return `${pfx}${String(n).padStart(width, "0")}`;
+  };
   /** Registro de cambios campo por campo (los datos personales sólo se registran por nombre de campo). */
   const changedFields = (before: Record<string, unknown>, patch: Record<string, unknown>) =>
     Object.keys(patch).filter((k) => JSON.stringify(before[k] ?? null) !== JSON.stringify(patch[k] ?? null));
@@ -352,12 +396,29 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           return { ...r, paidCents: r.paidCents + toBal, lateFeeCents: fee, lateFeePaidCents: r.lateFeePaidCents + toLate, vatPaidCents: (r.vatPaidCents ?? 0) + toVat, paidAt: input.paidAt };
         });
         s = { ...s, seq, collections: [...s.collections, col], installments };
+        // Prorrateo por abonos a capital (Access ActIntMen1A): sólo lo efectivamente aplicado a CAPITAL reduce la base;
+        // los pagos a interés, moratorio, IVA o gastos no la cambian. Se recalculan las partidas de interés sin pagos y
+        // no vencidas a la fecha del cobro; las demás conservan su importe.
+        const capitalPaid = col.allocations.filter((a) => s.installments.find((r) => r.id === a.installmentId)?.kind === "capital").reduce((x, a) => x + a.toBalanceCents, 0);
+        let recalcTxt = "";
+        if (capitalPaid > 0) {
+          const rc = recalcCreditInterest(credit, s.installments, s.collections, { asOf: input.paidAt, eventFolio: folio });
+          if (rc.changed.length) {
+            s = { ...s, installments: rc.installments };
+            recalcTxt = ` · interés recalculado en ${rc.changed.length} partida(s) por abono a capital`;
+          }
+          if (credit.mode === "pago_fijo" && col.movementType === "Abono a capital") {
+            const prev = credit.scheduleReview;
+            const rule = `Abono extraordinario ${folio} (${fmt(capitalPaid)}) en crédito de pagos fijos: el interés se recalculó por tramos; falta confirmar si se reduce el plazo o el pago fijo (no se modificaron las partidas de capital).`;
+            s = { ...s, credits: s.credits.map((c) => (c.id === credit.id ? { ...c, scheduleReview: { status: "Pendiente de validar" as const, rules: [...(prev?.rules ?? []), rule], generatedBy: prev?.generatedBy ?? actor(), generatedAt: prev?.generatedAt ?? nowStamp(), notes: prev?.notes } } : c)) };
+          }
+        }
         const total = collectionTotal(col);
         if (input.method === "efectivo" && mode === "caja") {
           s = addCash(s, { companyId: cid, date: input.paidAt, time: col.time, direction: "entrada", origin: "Cobro", concept: `Cobro ${credit.key}`, party: client.name, reference: folio, sourceType: "collection", sourceId: id, amountCents: total, operator: actor() });
         }
         const lateTxt = col.allocations.some((a) => a.toLateFeeCents > 0) ? ` · moratorio ${fmt(col.allocations.reduce((x, a) => x + a.toLateFeeCents, 0))}` : "";
-        s = audit(s, { companyId: cid, module: "Cobranza", action: "Cobro registrado", folio, detail: `${credit.key} · ${input.method === "efectivo" ? (mode === "cuentas" ? "Efectivo (cuentas internas)" : "Efectivo") : "Transferencia"} · ${fmt(total)}${lateTxt}`, result: "Éxito" });
+        s = audit(s, { companyId: cid, module: "Cobranza", action: "Cobro registrado", folio, detail: `${credit.key} · ${input.method === "efectivo" ? (mode === "cuentas" ? "Efectivo (cuentas internas)" : "Efectivo") : "Transferencia"} · ${fmt(total)}${lateTxt}${recalcTxt}`, result: "Éxito" });
         s = { ...s, drafts: s.drafts.filter((d) => d.creditId !== credit.id), documents: [{ id: `recibo-cobro--${id}`, companyId: cid, type: "recibo-cobro", sourceId: id, date: input.paidAt, version: "v1.0", status: "Generado" }, ...s.documents] };
         result = { ok: true, id };
         return s;
@@ -415,6 +476,12 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           return { ...r, paidCents: Math.max(0, r.paidCents - bal), lateFeeCents: Math.max(latePaid, r.lateFeeCents - assessed), lateFeePaidCents: latePaid, vatPaidCents: Math.max(0, (r.vatPaidCents ?? 0) - vat) };
         });
         s = { ...s, installments, collections: s.collections.map((c) => (c.id === id ? { ...c, status: "Revertido" as const, reversedAt: CUTOFF, reversalNote: note.trim() } : c)) };
+        // Un abono a capital revertido deja de reducir la base: las partidas que recalculó vuelven a calcularse sin él.
+        const revCredit = s.credits.find((c) => c.id === col.creditId);
+        if (revCredit && col.allocations.some((a) => s.installments.find((r) => r.id === a.installmentId)?.kind === "capital" && a.toBalanceCents > 0)) {
+          const rc = recalcCreditInterest(revCredit, s.installments, s.collections, { asOf: col.paidAt, eventFolio: `${col.folio} (reversión)` });
+          if (rc.changed.length) s = { ...s, installments: rc.installments };
+        }
         if (col.method === "efectivo") {
           const credit = s.credits.find((c) => c.id === col.creditId)!;
           s = addCash(s, { companyId: col.companyId, date: CUTOFF, time: "18:00", direction: "salida", origin: "Ajuste", concept: `Reversa de ${col.folio}`, party: s.clients.find((c) => c.id === credit.clientId)?.name ?? "", reference: `${col.folio}-R`, sourceType: "collection", sourceId: col.id, amountCents: collectionTotal(col), operator: actor() });
@@ -462,8 +529,10 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         const { n, seq } = bump(s, cid, "credit");
         s = { ...s, seq };
         id = `${IDP[cid]}cr${pad(n, 2)}`;
-        const key = lk || uniqueKey(s.credits, cid, (k) => `${prefix(s, cid)}-CR-${pad(k, 3)}`, n);
+        const key = lk || legacyStyleKey(s.credits, cid, () => uniqueKey(s.credits, cid, (k) => `${prefix(s, cid)}-CR-${pad(k, 3)}`, n));
         const { notes, ...rest } = input.credit;
+        if (rest.mode !== "pago_fijo") delete rest.fixedPaymentCents;
+        else if (rest.fixedPaymentCents != null && !(Number.isInteger(rest.fixedPaymentCents) && rest.fixedPaymentCents > 0)) return rejected(s, "Créditos", "Pago fijo inválido");
         const credit: Credit = {
           ...rest,
           id,
@@ -490,7 +559,15 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           concepts: input.extras.map((e) => ({ label: e.label, kind: e.kind ?? "otro", cents: e.cents })),
           vatPct: profile.taxFieldsEnabled ? profile.demoVatPct : null,
           capitalAtMaturity: credit.capitalAtMaturity && credit.mode !== "pago_fijo",
+          fixedPaymentCents: credit.mode === "pago_fijo" ? credit.fixedPaymentCents : undefined,
         });
+        // Pagos fijos con pago contractual: el plazo es el que calcula Access (NumPagos de AnexarCapital1C).
+        const capRows = rows.filter((r) => r.kind === "capital");
+        if (credit.mode === "pago_fijo" && credit.fixedPaymentCents && capRows.length !== credit.term) {
+          credit.term = capRows.length;
+          credit.dueDate = addMonths(credit.startDate, credit.term);
+        }
+        if (credit.mode === "pago_fijo" && credit.fixedPaymentCents && credit.fixedPaymentCents <= Math.round((credit.principalCents * credit.rate.value) / 100)) return rejected(s, "Créditos", "El pago fijo no cubre el interés del primer mes");
         let gseq = s.seq[cid].guarantee;
         const guarantees: Guarantee[] = input.guarantees.map((g) => {
           gseq += 1;
@@ -575,6 +652,10 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         const lk = legacyKey?.trim().toUpperCase();
         if (lk && (!LEGACY_KEY.test(lk) || keyTaken(s.investments, cid, lk))) return rejected(s, "Inversiones", lk && LEGACY_KEY.test(lk) ? `La clave ${lk} ya existe en la empresa` : "Clave de inversión inválida");
         if (v.relatedInvestmentId && !s.investments.some((x) => x.id === v.relatedInvestmentId && x.investorId === v.investorId)) return rejected(s, "Inversiones", "La inversión relacionada no es del mismo inversionista");
+        if (!Number.isInteger(v.principalCents) || v.principalCents <= 0) return rejected(s, "Inversiones", "Capital inválido");
+        if (v.frequency === "Por confirmar") return rejected(s, "Inversiones", "Frecuencia de pago sin definir");
+        if (v.frequency === "Personalizada" && !(Number.isInteger(v.frequencyMonths) && v.frequencyMonths! >= 1 && v.frequencyMonths! <= 12)) return rejected(s, "Inversiones", "Frecuencia personalizada fuera de 1 a 12 meses");
+        if (v.frequency !== "Personalizada") delete v.frequencyMonths;
         const viaAccounts = v.channel === "efectivo" && cashMode(s, cid) === "cuentas";
         if (v.channel === "efectivo" && cashMode(s, cid) === "ninguno") return rejected(s, "Inversiones", "Efectivo no habilitado");
         if (viaAccounts) accountId = conceptAccount(s, cid, "capital"); // Express TransCapital2: DEPOSITO en la cuenta 1
@@ -583,7 +664,7 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         const a2 = bump(s, cid, "invMov");
         s = { ...s, seq: a2.seq };
         id = `${IDP[cid]}in${pad(a1.n, 2)}`;
-        const key = lk || uniqueKey(s.investments, cid, (k) => `${prefix(s, cid)}-INV-${pad(k, 3)}`, a1.n);
+        const key = lk || legacyStyleKey(s.investments, cid, () => uniqueKey(s.investments, cid, (k) => `${prefix(s, cid)}-INV-${pad(k, 3)}`, a1.n));
         const inv: Investment = { investmentType: "Inversión a plazo", ...v, id, key, companyId: cid, dueDate: addMonths(v.startDate, v.term), demo: true, scheduleReview: { status: "Pendiente de validar", rules: pendingInvestmentRules(v.frequency), generatedBy: actor(), generatedAt: nowStamp() } };
         const acc = s.accounts.find((x) => x.id === accountId && x.companyId === cid);
         const mv: InvestmentMovement = { id: `${IDP[cid]}im${pad(a2.n, 3)}`, companyId: cid, folio: `${prefix(s, cid)}-MI-${a2.n}`, investmentId: id, type: "Aportación", recordedAt: CUTOFF, paidAt: v.startDate, amountCents: v.principalCents, method: v.channel, accountId: acc?.id, bank: s.banks.find((b) => b.id === acc?.bankId)?.name, reference, status: "Emitido", notes: viaAccounts ? "Inversión de capital recibida en efectivo (cuenta interna CAP)" : "Inversión recibida" };
@@ -607,6 +688,10 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
       accountId?: string;
       reference?: string;
       notes: string;
+      /** Rendimientos mensuales que liquida el pago (n del mes y centavos). Si se omite, se aplican del más antiguo. */
+      applications?: YieldApplication[];
+      /** Identificador de la solicitud (idempotencia ante doble clic o reintento). */
+      requestId?: string;
     }): WriteResult {
       let result: WriteResult = { ok: false, reason: "" };
       set((s0) => {
@@ -619,31 +704,252 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           return rejected(s, "Inversiones", err);
         }
         const cid = inv.companyId;
-        if (v.type.startsWith("Retiro")) {
-          const capital = s.investmentMovements.filter((m) => m.investmentId === inv.id && m.status === "Emitido").reduce((x, m) => x + (m.type === "Aportación" ? m.amountCents : m.type.startsWith("Retiro") ? -m.amountCents : 0), 0);
-          if (v.amountCents > capital) {
-            result = { ok: false, reason: `El retiro excede el capital disponible en la simulación (${fmt(capital)}).` };
-            return rejected(s, "Inversiones", "Retiro mayor al capital disponible");
+        const fail = (reason: string, short = reason) => {
+          result = { ok: false, reason };
+          return rejected(s, "Inversiones", short);
+        };
+        if (v.requestId) {
+          const dup = s.investmentMovements.find((m) => m.investmentId === inv.id && m.requestId === v.requestId && !isVoid(m.status));
+          if (dup) {
+            result = { ok: true, id: dup.id };
+            return s;
           }
+        }
+        if (!Number.isInteger(v.amountCents) || v.amountCents <= 0) return fail("El importe debe ser mayor a cero (centavos enteros).", "Importe inválido");
+        if (inv.legacyStatus === "PAGADO") return fail("La inversión está liquidada.", "Inversión liquidada");
+        const sign = capitalSign({ type: v.type });
+        const capitalBefore = investmentCapitalAt(inv.id, s.investmentMovements, v.paidAt);
+        let applications: YieldApplication[] | undefined;
+        if (sign < 0) {
+          // Ningún retiro puede dejar el capital negativo, ni en su fecha ni en fechas posteriores con otros movimientos.
+          const minAfter = investmentCapitalMinFrom(inv.id, s.investmentMovements, v.paidAt);
+          const available = Math.min(capitalBefore, minAfter);
+          if (v.amountCents > available) return fail(`El retiro excede el capital disponible a esa fecha (${fmt(Math.max(0, available))}).`, "Retiro mayor al capital disponible");
+          if (v.type === "Retiro total" && v.amountCents !== capitalBefore) return fail(`El retiro total debe ser igual al capital vigente (${fmt(capitalBefore)}).`, "Retiro total distinto al capital");
+        }
+        if (v.type === "Rendimiento") {
+          const gross = v.grossCents ?? v.amountCents;
+          const rows = investmentSchedule(inv, s.investmentMovements, v.paidAt > CUTOFF ? v.paidAt : CUTOFF);
+          // Sólo rendimientos ya generados (mes cumplido) a la fecha del pago; nunca más de lo pendiente de cada mes.
+          const open = rows.filter((r) => r.pending > 0 && r.accrualDate <= v.paidAt);
+          if (v.applications?.length) {
+            const seen = new Set<number>();
+            for (const a of v.applications) {
+              const r = open.find((x) => x.n === a.n);
+              if (!r || seen.has(a.n)) return fail(`El rendimiento del mes ${a.n} no está pendiente o aún no se genera a esa fecha.`, "Aplicación inválida");
+              if (!Number.isInteger(a.cents) || a.cents <= 0 || a.cents > r.pending) return fail(`El importe aplicado al mes ${a.n} excede su pendiente (${fmt(r.pending)}).`, "Aplicación mayor al pendiente");
+              seen.add(a.n);
+            }
+            applications = v.applications.map((a) => ({ n: a.n, cents: a.cents, docId: open.find((x) => x.n === a.n)?.docId }));
+          } else {
+            let left = gross;
+            applications = [];
+            for (const r of open) {
+              if (left <= 0) break;
+              const c = Math.min(left, r.pending);
+              applications.push({ n: r.n, cents: c, docId: r.docId });
+              left -= c;
+            }
+            if (left > 0) return fail(`El pago excede los rendimientos generados pendientes a esa fecha (${fmt(open.reduce((x, r) => x + r.pending, 0))}).`, "Pago mayor al rendimiento pendiente");
+          }
+          const applied = applications.reduce((x, a) => x + a.cents, 0);
+          if (applied !== gross) return fail(`La suma aplicada (${fmt(applied)}) no coincide con el rendimiento bruto pagado (${fmt(gross)}).`, "Aplicación no cuadra");
         }
         const investor = s.investors.find((x) => x.id === inv.investorId)!;
         const im = cashMode(s, cid);
-        if (v.method === "efectivo" && im === "ninguno") {
-          result = { ok: false, reason: "La empresa no tiene habilitado el efectivo." };
-          return rejected(s, "Inversiones", "Efectivo no habilitado");
-        }
+        if (v.method === "efectivo" && im === "ninguno") return fail("La empresa no tiene habilitado el efectivo.", "Efectivo no habilitado");
         // Express (TransPagoSaldo2): en efectivo, los rendimientos salen de la cuenta REND y el capital de CAP.
         if (v.method === "efectivo" && im === "cuentas") v = { ...v, accountId: conceptAccount(s, cid, v.type === "Rendimiento" ? "rendimiento" : "capital") };
         const { n, seq } = bump(s, cid, "invMov");
         const id = `${IDP[cid]}im${pad(n, 3)}`;
         const acc = s.accounts.find((x) => x.id === v.accountId && x.companyId === cid);
-        const mv: InvestmentMovement = { id, companyId: cid, folio: `${prefix(s, cid)}-MI-${n}`, investmentId: v.investmentId, type: v.type, recordedAt: CUTOFF, paidAt: v.paidAt, dueDate: v.dueDate, amountCents: v.amountCents, grossCents: v.grossCents, vatCents: v.vatCents, withholdingCents: v.withholdingCents, method: v.method, accountId: acc?.id, bank: s.banks.find((b) => b.id === acc?.bankId)?.name, reference: v.reference, status: "Emitido", notes: v.notes };
+        const offPeriod = sign !== 0 && !isInvestmentBoundary(inv, v.paidAt) ? true : undefined;
+        const mv: InvestmentMovement = {
+          id,
+          companyId: cid,
+          folio: `${prefix(s, cid)}-MI-${n}`,
+          investmentId: v.investmentId,
+          type: v.type,
+          recordedAt: CUTOFF,
+          paidAt: v.paidAt,
+          dueDate: v.dueDate,
+          amountCents: v.amountCents,
+          grossCents: v.grossCents,
+          vatCents: v.vatCents,
+          withholdingCents: v.withholdingCents,
+          method: v.method,
+          accountId: acc?.id,
+          bank: s.banks.find((b) => b.id === acc?.bankId)?.name,
+          reference: v.reference,
+          status: "Emitido",
+          notes: v.notes,
+          applications,
+          capitalBeforeCents: sign !== 0 ? capitalBefore : undefined,
+          capitalAfterCents: sign !== 0 ? capitalBefore + sign * v.amountCents : undefined,
+          requestId: v.requestId,
+          offPeriod,
+        };
         s = { ...s, seq, investmentMovements: [...s.investmentMovements, mv], documents: [{ id: `recibo-inversion--${id}`, companyId: cid, type: "recibo-inversion", sourceId: id, date: v.paidAt, version: "v1.0", status: "Generado" }, ...s.documents] };
         if (v.method === "efectivo" && im === "caja") {
           s = addCash(s, { companyId: cid, date: v.paidAt, time: "17:30", direction: v.type === "Aportación" ? "entrada" : "salida", origin: v.type === "Aportación" ? "Inversión" : v.type === "Rendimiento" ? "Rendimiento" : "Retiro", concept: `${v.type} ${inv.key}`, party: investor.name, reference: mv.folio, sourceType: "investmentMovement", sourceId: id, amountCents: v.amountCents, operator: actor() });
         }
         result = { ok: true, id };
-        return audit(s, { companyId: cid, module: "Inversiones", action: `${v.type}`, folio: inv.key, detail: `${mv.folio} · ${fmt(v.amountCents)}`, result: "Éxito" });
+        const capTxt = sign !== 0 ? ` · capital ${fmt(capitalBefore)} → ${fmt(capitalBefore + sign * v.amountCents)}${offPeriod ? " (rige desde el mes siguiente)" : ""}` : "";
+        const appTxt = applications?.length ? ` · meses ${applications.map((a) => a.n).join(", ")}` : "";
+        return audit(s, { companyId: cid, module: "Inversiones", action: `${v.type}`, folio: inv.key, detail: `${mv.folio} · ${fmt(v.amountCents)}${capTxt}${appTxt}`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /**
+     * Reinversión de rendimientos exigibles: el rendimiento queda liquidado y su importe se suma al capital desde la
+     * fecha efectiva, SIN movimiento de dinero (no genera caja, banco ni conciliación). Una sola operación atómica:
+     * si cualquier validación falla, no se registra nada. Idempotente con requestId.
+     */
+    reinvestYields(v: { investmentId: string; effectiveDate: string; applications: YieldApplication[]; reason: string; reference?: string; requestId: string }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s) => {
+        const inv = s.investments.find((x) => x.id === v.investmentId);
+        if (!inv) return s;
+        const err = guard(inv.companyId);
+        const fail = (reason: string, short = reason) => {
+          result = { ok: false, reason };
+          return rejected(s, "Inversiones", short);
+        };
+        if (err) return fail(err);
+        const cid = inv.companyId;
+        const dup = s.investmentMovements.find((m) => m.investmentId === inv.id && m.requestId === v.requestId && !isVoid(m.status));
+        if (dup) {
+          result = { ok: true, id: dup.id };
+          return s;
+        }
+        if (!v.reason.trim()) return fail("Indica el motivo de la reinversión.", "Falta motivo");
+        if (inv.legacyStatus === "PAGADO") return fail("La inversión está liquidada.", "Inversión liquidada");
+        if (inv.vatApplies || inv.withholdingApplies) return fail("La inversión tiene IVA o retención: la regla fiscal de la reinversión está pendiente de confirmar con la contadora.", "Reinversión con impuestos pendiente de regla");
+        if (v.effectiveDate > CUTOFF) return fail("La fecha efectiva no puede ser futura.", "Fecha futura");
+        const rows = investmentSchedule(inv, s.investmentMovements, v.effectiveDate);
+        if (!v.applications.length) return fail("Selecciona al menos un rendimiento exigible.", "Sin rendimientos");
+        const seen = new Set<number>();
+        for (const a of v.applications) {
+          const r = rows.find((x) => x.n === a.n);
+          if (!r || !r.due || seen.has(a.n)) return fail(`El rendimiento del mes ${a.n} no es exigible a la fecha efectiva o ya está liquidado.`, "Rendimiento no exigible");
+          if (!Number.isInteger(a.cents) || a.cents <= 0 || a.cents > r.pending) return fail(`El importe del mes ${a.n} excede su pendiente (${fmt(r.pending)}).`, "Reinversión mayor al pendiente");
+          seen.add(a.n);
+        }
+        const total = v.applications.reduce((x, a) => x + a.cents, 0);
+        const before = investmentCapitalAt(inv.id, s.investmentMovements, v.effectiveDate);
+        const { n, seq } = bump(s, cid, "invMov");
+        const id = `${IDP[cid]}im${pad(n, 3)}`;
+        const offPeriod = !isInvestmentBoundary(inv, v.effectiveDate) || undefined;
+        const mv: InvestmentMovement = {
+          id,
+          companyId: cid,
+          folio: `${prefix(s, cid)}-MI-${n}`,
+          investmentId: inv.id,
+          type: "Reinversión",
+          recordedAt: CUTOFF,
+          paidAt: v.effectiveDate,
+          amountCents: total,
+          method: "transferencia",
+          reference: v.reference,
+          status: "Emitido",
+          notes: v.reason.trim(),
+          applications: v.applications.map((a) => ({ n: a.n, cents: a.cents, docId: rows.find((x) => x.n === a.n)?.docId })),
+          capitalBeforeCents: before,
+          capitalAfterCents: before + total,
+          requestId: v.requestId,
+          offPeriod,
+        };
+        result = { ok: true, id };
+        const ns = { ...s, seq, investmentMovements: [...s.investmentMovements, mv] };
+        return audit(ns, { companyId: cid, module: "Inversiones", action: "Reinversión de rendimientos", folio: inv.key, detail: `${mv.folio} · ${fmt(total)} · meses ${v.applications.map((a) => a.n).join(", ")} · capital ${fmt(before)} → ${fmt(before + total)}${offPeriod ? " (rige desde el mes siguiente)" : ""} · sin movimiento de dinero`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /**
+     * Modificación de tasa, plazo o frecuencia con fecha efectiva. Conserva el historial (inv.conditions); los meses
+     * anteriores a la fecha efectiva mantienen sus condiciones. No se permite si afecta rendimientos ya pagados o
+     * reinvertidos. Un addendum generado no cambia condiciones por sí solo: se liga aquí con addendumId.
+     */
+    modifyInvestmentConditions(v: { investmentId: string; effectiveDate: string; rate?: Rate; term?: number; frequency?: InvestmentFrequency; frequencyMonths?: number; reason: string; reference?: string; addendumId?: string }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s) => {
+        const inv = s.investments.find((x) => x.id === v.investmentId);
+        if (!inv) return s;
+        const err = guard(inv.companyId);
+        const fail = (reason: string, short = reason) => {
+          result = { ok: false, reason };
+          return rejected(s, "Inversiones", short);
+        };
+        if (err) return fail(err);
+        if (!v.reason.trim()) return fail("Indica el motivo del cambio.", "Falta motivo");
+        if (inv.legacyStatus === "PAGADO") return fail("La inversión está liquidada.", "Inversión liquidada");
+        if (v.effectiveDate < inv.startDate) return fail("La fecha efectiva es anterior a la apertura.", "Fecha inválida");
+        const next: Partial<InvestmentTerms> = {};
+        const previous: Partial<InvestmentTerms> = {};
+        if (v.rate) {
+          if (!(v.rate.value > 0 && v.rate.value <= 100)) return fail("Tasa inválida.");
+          if (v.rate.value !== inv.rate.value || v.rate.period !== inv.rate.period) {
+            next.rate = v.rate;
+            previous.rate = inv.rate;
+          }
+        }
+        if (v.term != null) {
+          if (!Number.isInteger(v.term) || v.term < 1 || v.term > 600) return fail("Plazo inválido.");
+          if (v.term !== inv.term) {
+            const newDue = addMonths(inv.startDate, v.term);
+            if (newDue <= v.effectiveDate) return fail("El nuevo vencimiento debe ser posterior a la fecha efectiva.", "Vencimiento inválido");
+            next.term = v.term;
+            next.dueDate = newDue;
+            previous.term = inv.term;
+            previous.dueDate = inv.dueDate;
+          }
+        }
+        if (v.frequency) {
+          if (v.frequency === "Por confirmar") return fail("Elige una frecuencia de pago.");
+          const fm = v.frequency === "Personalizada" ? v.frequencyMonths : undefined;
+          if (v.frequency === "Personalizada" && !(Number.isInteger(fm) && fm! >= 1 && fm! <= 12)) return fail("La frecuencia personalizada debe ser de 1 a 12 meses.", "Frecuencia inválida");
+          if (v.frequency !== inv.frequency || fm !== inv.frequencyMonths) {
+            next.frequency = v.frequency;
+            next.frequencyMonths = fm;
+            previous.frequency = inv.frequency;
+            previous.frequencyMonths = inv.frequencyMonths;
+          }
+        }
+        if (!Object.keys(next).length) return fail("No hay cambios respecto a las condiciones vigentes.", "Sin cambios");
+        // Los meses que inician en la fecha efectiva o después no deben tener pagos ni reinversiones aplicados.
+        const rows = investmentSchedule(inv, s.investmentMovements);
+        const touched = rows.filter((r: YieldRow) => r.from >= v.effectiveDate && r.paidCents + r.reinvestedCents > 0);
+        if (touched.length) return fail(`Hay rendimientos pagados o reinvertidos desde esa fecha (meses ${touched.map((r) => r.n).join(", ")}): revierte esos movimientos o elige una fecha posterior.`, "Afecta rendimientos pagados");
+        if (next.term != null && next.term < inv.term && rows.some((r) => r.accrualDate > (next.dueDate as string) && r.paidCents + r.reinvestedCents > 0)) return fail("Hay rendimientos pagados después del nuevo vencimiento.");
+        const step = next.frequency ? frequencyStep(next.frequency, next.term ?? inv.term, next.frequencyMonths) : null;
+        if (next.frequency && step == null) return fail("Frecuencia inválida.");
+        const cid = inv.companyId;
+        const cond: InvestmentCondition = {
+          id: `${inv.id}-cond-${(inv.conditions?.length ?? 0) + 1}`,
+          effectiveDate: v.effectiveDate,
+          previous,
+          next,
+          reason: v.reason.trim(),
+          reference: v.reference?.trim() || undefined,
+          addendumId: v.addendumId && s.generatedDocs.some((d) => d.id === v.addendumId && d.companyId === cid) ? v.addendumId : undefined,
+          offPeriod: !isInvestmentBoundary(inv, v.effectiveDate) || undefined,
+          by: actor(),
+          at: nowStamp(),
+        };
+        const updated: Investment = {
+          ...inv,
+          ...(next.rate ? { rate: next.rate } : {}),
+          ...(next.term != null ? { term: next.term, dueDate: next.dueDate! } : {}),
+          ...(next.frequency ? { frequency: next.frequency, frequencyMonths: next.frequencyMonths } : {}),
+          conditions: [...(inv.conditions ?? []), cond],
+          updatedAt: nowStamp(),
+        };
+        result = { ok: true, id: cond.id };
+        const ns = { ...s, investments: s.investments.map((x) => (x.id === inv.id ? updated : x)) };
+        const parts = [next.rate && `tasa ${previous.rate!.value}% → ${next.rate.value}%`, next.term != null && `plazo ${previous.term} → ${next.term} meses`, next.frequency && `frecuencia ${previous.frequency} → ${next.frequency}${step && next.frequency === "Personalizada" ? ` (${step} meses)` : ""}`].filter(Boolean).join("; ");
+        return audit(ns, { companyId: cid, module: "Inversiones", action: "Cambio de condiciones", folio: inv.key, detail: `${parts} · desde ${v.effectiveDate}${cond.offPeriod ? " (fuera de la fecha mensual: rige desde el mes siguiente)" : ""} · ${cond.reason}`, result: "Éxito" });
       });
       return result;
     },
@@ -1521,7 +1827,7 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
      * retiros ni calendario histórico de Express: no se recalculan pagos ya hechos. El capital no se cambia si la
      * aportación ya está registrada (eso duplicaría o descuadraría el dinero recibido). Requiere permiso de autorizar.
      */
-    updateInvestmentTerms(id: string, patch: Partial<Pick<Investment, "principalCents" | "rate" | "term" | "startDate" | "firstPaymentDate" | "frequency">>, reason: string): WriteResult {
+    updateInvestmentTerms(id: string, patch: Partial<Pick<Investment, "principalCents" | "rate" | "term" | "startDate" | "firstPaymentDate" | "frequency" | "frequencyMonths">>, reason: string): WriteResult {
       let result: WriteResult = { ok: false, reason: "" };
       set((s0) => {
         const s = s0;
@@ -1552,9 +1858,18 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           result = { ok: false, reason: "El capital ya se recibió (aportación registrada): no se cambia desde aquí para no duplicar ni descuadrar el dinero." };
           return rejected(s, "Inversiones", "Cambio de capital con aportación registrada");
         }
-        const allowed = ["principalCents", "rate", "term", "startDate", "firstPaymentDate", "frequency"] as const;
+        if (patch.frequency === "Por confirmar") {
+          result = { ok: false, reason: "Elige una frecuencia de pago." };
+          return s;
+        }
+        if ((patch.frequency ?? inv.frequency) === "Personalizada" && !(Number.isInteger(patch.frequencyMonths ?? inv.frequencyMonths) && (patch.frequencyMonths ?? inv.frequencyMonths)! >= 1 && (patch.frequencyMonths ?? inv.frequencyMonths)! <= 12)) {
+          result = { ok: false, reason: "La frecuencia personalizada debe ser de 1 a 12 meses." };
+          return s;
+        }
+        if (patch.frequency && patch.frequency !== "Personalizada") patch = { ...patch, frequencyMonths: undefined };
+        const allowed = ["principalCents", "rate", "term", "startDate", "firstPaymentDate", "frequency", "frequencyMonths"] as const;
         const clean: Record<string, unknown> = {};
-        for (const k of allowed) if (k in patch && patch[k] !== undefined) clean[k] = patch[k];
+        for (const k of allowed) if (k in patch && (patch[k] !== undefined || k === "frequencyMonths")) clean[k] = patch[k];
         const changed = changedFields(inv as unknown as Record<string, unknown>, clean);
         if (!changed.length) {
           result = { ok: false, reason: "No hay cambios que guardar." };

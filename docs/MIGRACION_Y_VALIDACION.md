@@ -31,3 +31,27 @@ La documentación funcional completa está en el repositorio web, en `docs/`:
 - No se versionan MDB, CSV, XLSX, JSON de migración ni `.env` (ver `.gitignore`).
 - `Personal.Contraseña` y la tabla `Usuarios` no se migran.
 - La bitácora no guarda contraseñas ni tokens.
+
+## Reunión del 11/12/2026
+
+- **Dominio:** `tools/sync-domain.mjs` copia también `money.ts` (aritmética exacta en centavos). La prueba 32 falla si `src/domain` difiere del front.
+- **Acciones nuevas** (validadas con zod):
+  - `reinvestYields` (Inversiones · registrar);
+  - `modifyInvestmentConditions` (Inversiones · autorizar).
+- **Acciones ampliadas:**
+  - `registerInvestmentMovement` acepta `applications` y `requestId`;
+  - `updateInvestmentTerms` acepta las frecuencias nuevas y `frequencyMonths`.
+- **Sin migración de esquema:** los campos nuevos viven en `data` (JSONB).
+- **Importador (`tools/migrate_access.py`):**
+  - identidad por `IdEntidad` sólo si los nombres son compatibles;
+  - frecuencias completas, con «Por confirmar» para valores desconocidos;
+  - signo del capital según `ConSaldoCapital2`;
+  - aplicaciones de rendimiento por partida;
+  - `fixedPaymentCents` (`IntMesPagoFijo`).
+- **Corrección de datos ya cargados:** `src/scripts/correcciones-reunion.ts`.
+  - Corre en simulación por defecto.
+  - `--apply` corrige frecuencias y el signo del capital.
+  - `--identidades` además separa personas fusionadas.
+  - `--rollback <run_id>` revierte la corrida.
+  - Respalda en `correction_backup` y no borra registros previos.
+- **Pruebas:** `test/reunion.test.ts` (34 casos); `npm test` suma 57.

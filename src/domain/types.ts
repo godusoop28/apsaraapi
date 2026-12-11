@@ -160,6 +160,11 @@ export interface Client extends Owned {
   demo?: boolean;
   /** Clave anterior, si se corrigió una colisión de claves generadas en la migración. */
   previousKey?: string;
+  /**
+   * Identidad pendiente de revisión: en Access varios registros compartían IdEntidad con nombres incompatibles.
+   * No se fusionaron; cada registro conserva su propia persona. Texto sin datos personales (claves de Access).
+   */
+  identityReview?: string;
   updatedAt?: string;
 }
 
@@ -259,6 +264,8 @@ export interface Credit extends Owned {
   legacyStatus?: string;
   /** Si el crédito fue cerrado (pagado/cancelado/reestructurado) no genera saldo pendiente. */
   closedStatus?: "Liquidado" | "Cancelado" | "Reestructurado";
+  /** Pago fijo mensual contractual (Access: Clientes.IntMesPagoFijo). Sólo modalidad de pagos fijos. */
+  fixedPaymentCents?: number;
   demo?: boolean;
 }
 
@@ -290,6 +297,23 @@ export interface Installment extends Owned {
    * (una partida sin interés ni moratorio) y se agregan folio, responsable, comprobante y cancelación.
    */
   expense?: ExpenseInfo;
+  /** Último recálculo del interés por abonos a capital (regla ActIntMen1A de Access, por tramos de 30 días). */
+  interestCalc?: InterestCalc;
+}
+
+/** Traza del cálculo de interés de una partida: tramos, capital de cada tramo y días financieros. */
+export interface InterestCalc {
+  rule: string;
+  at: string;
+  /** Cobro que originó el recálculo. */
+  eventFolio?: string;
+  previousCents: number;
+  periodFrom: string;
+  periodTo: string;
+  ratePct: number;
+  tramos: { from: string; to: string; days: number; capitalCents: number; cents: number }[];
+  /** Los días reales hasta el abono exceden 30 (fin de mes): caso pendiente de confirmar con la empresa. */
+  capped?: boolean;
 }
 
 /* ---------- Gastos y gestiones (recuperables del acreditado) ---------- */
@@ -454,10 +478,58 @@ export interface Investor extends Owned {
   sex?: string;
   /** Clave anterior, si se corrigió una colisión de claves generadas en la migración. */
   previousKey?: string;
+  /**
+   * Identidad pendiente de revisión: en Access varios registros compartían IdEntidad con nombres incompatibles.
+   * No se fusionaron; cada registro conserva su propia persona. Texto sin datos personales (claves de Access).
+   */
+  identityReview?: string;
   updatedAt?: string;
 }
 
-export type InvestmentFrequency = "Mensual" | "Bimestral" | "Trimestral" | "Al vencimiento";
+/**
+ * Frecuencia de PAGO de rendimientos (la generación siempre es mensual). «Trimestral» se conserva por los registros de
+ * Access; «Personalizada» usa `frequencyMonths` (1 a 12); «Por confirmar» guarda un valor de Access sin equivalencia
+ * (se conserva en `legacyFrequency` y sus rendimientos nunca se marcan exigibles hasta mapearlo).
+ */
+export type InvestmentFrequency = "Mensual" | "Bimestral" | "Trimestral" | "Semestral" | "Anual" | "Al vencimiento" | "Personalizada" | "Por confirmar";
+
+/** Condiciones de una inversión en una fecha (tasa mensual, plazo y frecuencia de pago). */
+export interface InvestmentTerms {
+  rate: Rate;
+  term: number;
+  dueDate: string;
+  frequency: InvestmentFrequency;
+  frequencyMonths?: number;
+}
+
+/**
+ * Modificación de condiciones con vigencia (cambio de tasa, plazo o frecuencia). Nunca se borra: el historial completo
+ * permite calcular cada mes con la tasa y la frecuencia que le correspondían.
+ */
+export interface InvestmentCondition {
+  id: string;
+  /** Fecha desde la que rige. Se aplica a los meses que inician en esa fecha o después. */
+  effectiveDate: string;
+  previous: Partial<InvestmentTerms>;
+  next: Partial<InvestmentTerms>;
+  reason: string;
+  reference?: string;
+  /** Addendum relacionado (documento generado), si existe. Generar un addendum NO cambia condiciones por sí solo. */
+  addendumId?: string;
+  /** La fecha efectiva no coincide con el inicio de un mes de la inversión (caso a validar por la empresa). */
+  offPeriod?: boolean;
+  by: string;
+  at: string;
+}
+
+/** Aplicación de un pago o reinversión a un rendimiento mensual concreto. */
+export interface YieldApplication {
+  /** Número del mes de rendimiento (1 = primer mes). */
+  n: number;
+  cents: number;
+  /** Partida de Access (DetalleDocumentos2), si proviene de la migración. */
+  docId?: string;
+}
 
 /** Calendario de rendimientos registrado en el sistema (migrado de Access). */
 export interface InvestmentScheduleRow {
@@ -495,9 +567,19 @@ export interface Investment extends Owned {
   /** Inversión anterior del mismo inversionista de la que proviene (reinversión registrada como nueva operación, como en Express). */
   relatedInvestmentId?: string;
   updatedAt?: string;
+  /** Meses entre pagos cuando la frecuencia es «Personalizada» (1 a 12). */
+  frequencyMonths?: number;
+  /** Valor original de Access (Inversores.PagoRend) cuando no tiene equivalencia confirmada. */
+  legacyFrequency?: string;
+  /** Historial de modificaciones de tasa, plazo y frecuencia (rate/term/frequency/dueDate son los vigentes). */
+  conditions?: InvestmentCondition[];
 }
 
-export type InvestmentMovementType = "Aportación" | "Rendimiento" | "Retiro de capital" | "Retiro total" | "Vencimiento" | "Renovación (pendiente)";
+/**
+ * Tipos de movimiento. El importe siempre es positivo: la dirección la da el tipo (Aportación y Reinversión suman capital;
+ * los retiros lo restan). «Reinversión» capitaliza rendimientos sin mover dinero (no genera caja ni banco).
+ */
+export type InvestmentMovementType = "Aportación" | "Rendimiento" | "Reinversión" | "Retiro de capital" | "Retiro total" | "Vencimiento" | "Renovación (pendiente)";
 
 export interface InvestmentMovement extends Owned {
   id: string;
@@ -519,6 +601,17 @@ export interface InvestmentMovement extends Owned {
   reference?: string;
   status: MovementStatus;
   notes: string;
+  /** Rendimientos mensuales que liquida (pago o reinversión). Un pago agrupado liquida varios meses. */
+  applications?: YieldApplication[];
+  /** Capital antes y después del movimiento (aportación, retiro o reinversión), a su fecha efectiva. */
+  capitalBeforeCents?: number;
+  capitalAfterCents?: number;
+  /** Identificador de la solicitud: evita registrar dos veces la misma operación (doble clic o reintento). */
+  requestId?: string;
+  /** La fecha no coincide con el inicio de un mes de la inversión: el cambio de capital rige desde el mes siguiente. */
+  offPeriod?: boolean;
+  /** Procedencia en Access (importe con su signo original y concepto), para movimientos migrados. */
+  legacy?: { table: string; idPago?: string; concept?: string; pagoSaldoCents?: number; evidence?: string; review?: boolean };
 }
 
 /* ---------- Tesorería ---------- */

@@ -8,7 +8,7 @@
  *    (prorrateos, moratorio calculado) se presentan como ESTIMACIONES y no se suman al adeudo.
  */
 import { addDays, CUTOFF, diffDays } from "./format";
-import { balanceOf, collectionTotal, investmentSchedule, isVoid, lateOf, summarizeCredit, summarizeInvestment, vatOf, type CreditSummary } from "./selectors";
+import { balanceOf, collectionTotal, investmentSchedule, isVoid, lateOf, summarizeCredit, summarizeInvestment, vatOf, yieldPayments, type CreditSummary } from "./selectors";
 import type {
   BankLine,
   Client,
@@ -491,22 +491,24 @@ export function agendaEvents(s: DemoState, from: string, to: string): AgendaEven
   for (const inv of s.investments) {
     const sum = summarizeInvestment(inv, s.investmentMovements);
     const party = investors.get(inv.investorId)?.name ?? "—";
-    for (const row of investmentSchedule(inv, s.investmentMovements)) {
-      if (row.date < from || row.date > to) continue;
-      const paid = !!row.paid;
+    // Un evento por FECHA EXIGIBLE de pago (agrupa los meses generados según la frecuencia), no por mes generado.
+    for (const p of yieldPayments(investmentSchedule(inv, s.investmentMovements))) {
+      if (p.date < from || p.date > to) continue;
+      const paid = p.pending === 0;
       if (!paid && sum.status === "Liquidada") continue;
+      const ns = p.rows.map((r) => r.n);
       out.push({
-        key: `y-${inv.id}-${row.n}-${row.date}`,
-        date: row.date,
+        key: `y-${inv.id}-${ns[0]}-${p.date}`,
+        date: p.date,
         type: "inversion-rendimiento",
         direction: "salida",
         party,
         sourceKey: inv.key,
         sourceId: inv.id,
-        concept: `Rendimiento ${row.n}`,
-        amount: paid ? row.paid!.grossCents ?? row.paid!.amountCents : row.amount,
-        status: paid ? "Liquidado" : row.date < CUTOFF ? "Vencido" : "Pendiente",
-        href: paid ? `/inversiones/${inv.id}` : `/inversiones/pagos/nuevo?inversion=${inv.id}&venc=${row.date}`,
+        concept: ns.length > 1 ? `Rendimientos ${ns[0]}–${ns[ns.length - 1]}` : `Rendimiento ${ns[0]}`,
+        amount: paid ? p.amount : p.pending,
+        status: paid ? "Liquidado" : p.date < CUTOFF ? "Vencido" : "Pendiente",
+        href: paid ? `/inversiones/${inv.id}` : `/inversiones/pagos/nuevo?inversion=${inv.id}&venc=${p.date}`,
         actionLabel: paid ? "Ver inversión" : "Registrar pago",
       });
     }
@@ -677,7 +679,7 @@ export function accountMovements(s: DemoState, accountId: string): AccountMoveme
     out.push({ type: "collection", id: c.id, date: c.paidAt, direction: "deposito", amountCents: split ?? collectionTotal(c), reference: c.reference ?? c.folio, label: `${c.folio} · ${cr?.key ?? ""}${parts}`, party: clients.get(cr?.clientId ?? "")?.name ?? "", status: isVoid(c.status) ? "Cancelado" : "Emitido" });
   }
   for (const m of s.investmentMovements) {
-    if (m.accountId !== accountId) continue;
+    if (m.accountId !== accountId || m.type === "Reinversión") continue;
     const inv = invs.get(m.investmentId);
     out.push({ type: "investmentMovement", id: m.id, date: m.paidAt, direction: m.type === "Aportación" ? "deposito" : "retiro", amountCents: m.amountCents, reference: m.reference ?? m.folio, label: `${m.folio} · ${m.type} ${inv?.key ?? ""}`, party: investors.get(inv?.investorId ?? "")?.name ?? "", status: isVoid(m.status) ? "Cancelado" : "Emitido" });
   }

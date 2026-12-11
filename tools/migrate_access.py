@@ -20,6 +20,7 @@ import datetime as dt
 import decimal
 import json
 import re
+import unicodedata
 from collections import defaultdict
 
 import pyodbc
@@ -256,6 +257,33 @@ def migrate_company(cid, path):
 
     states = {r["IdEstado"]: title(r["Estado"]) for r in T.get("Estados", [])}
     entities = {r["IdEntidad"]: s(r["Nombre"]) for r in T.get("Entidades", [])}
+
+    # ---------- identidad: IdEntidad compartido con nombres incompatibles ----------
+    # En Access hay registros distintos (p. ej. hermanos con los mismos apellidos) que comparten IdEntidad. Antes se
+    # fusionaban en una sola persona y los datos del último registro pisaban los del primero. Ahora sólo se fusionan si
+    # los nombres son compatibles (uno contiene todas las palabras del otro, sin acentos ni signos); si no, cada registro
+    # conserva su propia persona y queda marcado para revisión. Nunca se fusiona por apellidos ni entre empresas.
+    def norm_name(v):
+        t = unicodedata.normalize("NFKD", s(v).upper())
+        t = "".join(ch for ch in t if not unicodedata.combining(ch))
+        return {w for w in re.sub(r"[^A-Z ]", " ", t).split() if len(w) > 1}
+
+    def names_compatible(a, b):
+        A, B = norm_name(a), norm_name(b)
+        return not A or not B or A <= B or B <= A
+
+    def identity_splits(rows, idcol):
+        by_ent = defaultdict(list)
+        for x in rows:
+            if x.get("IdEntidad"):
+                by_ent[x["IdEntidad"]].append(x)
+        split = {}
+        for ent, lst in by_ent.items():
+            anchor = entities.get(ent) or s(lst[0]["Nombre"])
+            for x in lst:
+                if not names_compatible(s(x["Nombre"]) or anchor, anchor):
+                    split[x[idcol]] = ent
+        return split
     freqs = {r["IdFrecuencia"]: s(r["Frecuencia"]) for r in T.get("Frecuencias", [])}
 
     # ---------- bancos y cuentas ----------
@@ -322,14 +350,16 @@ def migrate_company(cid, path):
 
     clients, credits, installments, guarantors, guarantees, collections, documents_out = {}, [], [], [], [], [], []
 
-    def person_id(kind, r, idcol):
+    def person_id(kind, r, idcol, split=None):
         ent = r.get("IdEntidad")
-        if ent:
+        if ent and not (split and r[idcol] in split):
             return f"{p}-{kind}-{ent}", ent
         return f"{p}-{kind}-x{r[idcol]}", None
 
+    split_cl = identity_splits(clientes, "IdCliente")
+
     for r in clientes:
-        clid, ent = person_id("cl", r, "IdCliente")
+        clid, ent = person_id("cl", r, "IdCliente", split_cl)
         name = s(r["Nombre"]) or entities.get(ent, "") or f"Cliente {r['IdCliente']}"
         st = s(r["Status"]).upper()
         refs = []
@@ -358,6 +388,11 @@ def migrate_company(cid, path):
             "references": refs, "documents": documents(r, f"{p}-doc-{r['IdCliente']}"), "notes": "",
             "createdAt": d(r["Fecha"]) or "2020-01-01",
         }
+        if r["IdCliente"] in split_cl:
+            se = split_cl[r["IdCliente"]]
+            client["key"] = f"{P}-C{se:04d}-R{r['IdCliente']}"
+            client["legacyId"] = f"{se}/{r['IdCliente']}"
+            client["identityReview"] = f"IdEntidad {se} compartido en Access con otro registro de nombre distinto: no se fusionó (registro {r['IdCliente']})."
         prev = clients.get(clid)
         if prev:
             # la persona ya existe: conserva el alta más antigua y actualiza con los datos más recientes no vacíos
@@ -414,6 +449,7 @@ def migrate_company(cid, path):
             "rate": {"value": pct(r["TasaInteres"]), "period": "mensual"},
             "lateRate": {"value": pct(r["IntMoratorio"]), "period": "mensual"},
             "fixedConditions": (f"Pago fijo mensual de intereses: ${float(r['IntMesPagoFijo']):,.2f}" if (r.get("IntMesPagoFijo") or 0) > 0 else None),
+            "fixedPaymentCents": cents(r["IntMesPagoFijo"]) if (r.get("IntMesPagoFijo") or 0) > 0 else None,
             "commissionPct": pct(r.get("Comision")) or None,
             "promoterIds": [f"{p}-pr-{pid}" for pid, _ in com_by_client.get(r["IdCliente"], [])],
             "notesGeneral": {"text": s(r.get("Observaciones1")), "author": "Sistema Access", "date": d(r["Fecha"])},
@@ -544,11 +580,23 @@ def migrate_company(cid, path):
     for r in T.get("DetallePagos", []):
         det_pagos[r["IdPago"]].append(r)
     doc2_owner = {r["IdDocumento"]: r["IdInversor"] for r in T.get("DetalleDocumentos2", [])}
-    freq_map = {"MES": "Mensual", "BIM": "Bimestral", "TRIM": "Trimestral", "VENC": "Al vencimiento"}
+    # Inversores.PagoRend → frecuencia de pago. Equivalencias de la tabla Frecuencias de Access (MEN 1, BIM 2, TRIM 3,
+    # QTM 4, SEM 6, ANUAL 12, UNICA 0). Un valor sin equivalencia NO se convierte en «Mensual»: queda «Por confirmar» y se
+    # conserva el original en legacyFrequency (sus rendimientos no se marcan exigibles hasta mapearlo).
+    freq_map = {"MES": ("Mensual", None), "MEN": ("Mensual", None), "MENSUAL": ("Mensual", None), "BIM": ("Bimestral", None), "TRIM": ("Trimestral", None),
+                "QTM": ("Personalizada", 4), "SEM": ("Semestral", None), "ANUAL": ("Anual", None), "VENC": ("Al vencimiento", None), "UNICA": ("Al vencimiento", None)}
+
+    def inv_frequency(v):
+        raw = s(v).upper()
+        f, m = freq_map.get(raw, ("Por confirmar", None))
+        return f, m, (None if raw in freq_map else (raw or "sin dato"))
+
+    split_iv = identity_splits(inversores, "IdInversor")
+    sched_n = {}  # DetalleDocumentos2.IdDocumento → número de mes en el calendario de su inversión
     personal = {r["IdPersonal"]: s(r["Nombre"]) for r in T.get("Personal", [])}
 
     for r in inversores:
-        ivid, ent = person_id("iv", r, "IdInversor")
+        ivid, ent = person_id("iv", r, "IdInversor", split_iv)
         bens = []
         for k in (1, 2):
             nm = s(r.get(f"NombreB{k}"))
@@ -568,6 +616,11 @@ def migrate_company(cid, path):
             "economic": {"annualSalaryCents": 0, "bonusCents": 0, "profitSharingCents": 0, "otherIncomeCents": 0, "fundsOrigin": s(r.get("OrigenRec")) or None},
             "beneficiaries": bens, "documents": documents(r, f"{p}-idoc-{r['IdInversor']}"), "notes": "", "createdAt": d(r["Fecha"]) or "2020-01-01",
         }
+        if r["IdInversor"] in split_iv:
+            se = split_iv[r["IdInversor"]]
+            inv_person["key"] = f"{P}-I{se:04d}-R{r['IdInversor']}"
+            inv_person["legacyId"] = f"{se}/{r['IdInversor']}"
+            inv_person["identityReview"] = f"IdEntidad {se} compartido en Access con otro registro de nombre distinto: no se fusionó (registro {r['IdInversor']})."
         prev = investors.get(ivid)
         if prev:
             created = prev["createdAt"]
@@ -592,14 +645,16 @@ def migrate_company(cid, path):
         principal = cents(r["Monto"])
         schedule = []
         for i, x in enumerate(rend):
+            sched_n[x["IdDocumento"]] = i + 1
             schedule.append({"n": i + 1, "date": d(x["Vencimiento"]), "capital": principal, "amount": cents(x["Importe"]), "concept": s(x["Concepto"]), "docId": f"{P}-R{x['IdDocumento']}"})
+        freq, freq_months, freq_legacy = inv_frequency(r["PagoRend"])
         investments.append({
             "id": inid, "companyId": cid, "legacyId": str(r["IdInversor"]), "key": s(r["Clave"]) or f"{P}-IN{r['IdInversor']}",
-            "investorId": ivid, "investmentType": f"Inversión · rendimiento {freq_map.get(s(r['PagoRend']).upper(), s(r['PagoRend']) or 'mensual').lower()}",
+            "investorId": ivid, "investmentType": f"Inversión · rendimiento {(freq if not freq_legacy else s(r['PagoRend']) or 'sin frecuencia').lower()}",
             "principalCents": principal, "channel": channel, "startDate": start, "firstPaymentDate": d(r.get("Fecha1Pago")) or (schedule[0]["date"] if schedule else None),
             "dueDate": due or (schedule[-1]["date"] if schedule else start), "term": int(r["Plazo"] or 0),
             "rate": {"value": pct(r["TasaRend"]), "period": "mensual"},
-            "frequency": freq_map.get(s(r["PagoRend"]).upper(), "Mensual"),
+            "frequency": freq, "frequencyMonths": freq_months, "legacyFrequency": freq_legacy,
             "promoterId": None, "notes": s(r.get("Observaciones1")), "notesOps": s(r.get("Observaciones2")),
             "advisor": personal.get(r.get("IdPersonal")) or None,
             "vatApplies": bool(r.get("IVA")), "withholdingApplies": bool(r.get("RET")),
@@ -627,15 +682,25 @@ def migrate_company(cid, path):
                 "method": method(pg["FormaPago"]), "bank": s(pg["Banco"]) or None, "reference": s(pg["Referencia"]) or None, "status": st}
         if y:
             gross = sum(cents(x.get("PagoSaldo")) for x in y)
+            # Aplicación por partida (DetallePagos.IdDocumento → DetalleDocumentos2): el pago agrupado liquida cada mes.
+            apps = [{"n": sched_n.get(x.get("IdDocumento"), 0), "cents": cents(x.get("PagoSaldo")), "docId": f"{P}-R{x['IdDocumento']}"}
+                    for x in y if x.get("IdDocumento") and cents(x.get("PagoSaldo")) > 0 and sched_n.get(x.get("IdDocumento"))]
             vat = sum(cents(x.get("PagoIVA")) for x in y)
             ret = sum(cents(x.get("RETISR")) for x in y)
             inv_movs.append({**base, "id": f"{p}-ip-{idp}", "legacyId": str(idp), "folio": f"{P}-MI-{folio_n}", "type": "Rendimiento",
                              "amountCents": gross + vat - ret, "grossCents": gross, "vatCents": vat or None, "withholdingCents": ret or None,
-                             "dueDate": min(d(x["Vencimiento"]) for x in y), "notes": ", ".join(s(x["Concepto"]) for x in y) + (". " + s(pg["Observaciones"]) if s(pg["Observaciones"]) else "")})
+                             "dueDate": min(d(x["Vencimiento"]) for x in y), "applications": apps if apps and sum(a["cents"] for a in apps) == gross else None, "notes": ", ".join(s(x["Concepto"]) for x in y) + (". " + s(pg["Observaciones"]) if s(pg["Observaciones"]) else "")})
         if c:
+            # Signo de DetallePagos.PagoSaldo en partidas CAPITAL (evidencia: consulta ConSaldoCapital2 de Access, que suma
+            # los negativos como aumentos y los positivos como disminuciones del capital): negativo = incremento de
+            # capital; positivo = retiro. El importe se guarda positivo; el original con su signo queda en «legacy».
             amt = sum(cents(x.get("PagoSaldo")) for x in c)
-            inv_movs.append({**base, "id": f"{p}-ic-{idp}", "legacyId": str(idp), "folio": f"{P}-MI-{folio_n}" + ("-C" if y else ""), "type": "Retiro de capital",
-                             "amountCents": amt, "dueDate": d(c[0]["Vencimiento"]), "notes": "Pago de capital" + (". " + s(pg["Observaciones"]) if s(pg["Observaciones"]) else "")})
+            kind_c = "Aportación" if amt < 0 else "Retiro de capital"
+            inv_movs.append({**base, "id": f"{p}-ic-{idp}", "legacyId": str(idp), "folio": f"{P}-MI-{folio_n}" + ("-C" if y else ""), "type": kind_c,
+                             "amountCents": abs(amt), "dueDate": d(c[0]["Vencimiento"]),
+                             "legacy": {"table": "DetallePagos", "idPago": str(idp), "concept": ", ".join(s(x["Concepto"]) for x in c), "pagoSaldoCents": amt,
+                                        "evidence": "ConSaldoCapital2", "review": True if amt == 0 or any(cents(x.get("PagoSaldo")) * amt < 0 for x in c) else None},
+                             "notes": ("Incremento de capital" if amt < 0 else "Pago de capital") + (". " + s(pg["Observaciones"]) if s(pg["Observaciones"]) else "")})
         documents_out.append({"id": f"recibo-inversion--{p}-ip-{idp}", "companyId": cid, "type": "recibo-inversion", "sourceId": f"{p}-ip-{idp}" if y else f"{p}-ic-{idp}",
                               "date": d(pg["Fecha"]), "version": "v1.0", "status": "Generado"})
 
