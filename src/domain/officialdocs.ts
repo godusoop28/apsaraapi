@@ -62,7 +62,9 @@ export const OFFICIAL_FORMATS: Record<OfficialDocType, OfficialFormat> = {
   "compraventa-vehiculo": {
     type: "compraventa-vehiculo", label: "Contrato de compraventa de automóvil", slug: "Contrato-Compraventa", source: "credit", needs: "vehicle",
     description: "Compraventa del vehículo seleccionado del expediente. Precio, pago y fechas se capturan y confirman en el documento.",
-    files: { apsara: "APSARA CONT COMPRA-VENTA.docm", ashir: "ASHIR CONT COMPRA-VENTA.docm" }, legacyQuery: CONTRATOS,
+    // La empresa entregó un solo machote de compraventa (el de ASHIR): no menciona a la empresa y sus partes fijas son
+    // las mismas que en los pagarés de ambas, así que APSARA usa ese mismo formato.
+    files: { apsara: "ASHIR CONT COMPRA-VENTA.docm", ashir: "ASHIR CONT COMPRA-VENTA.docm" }, legacyQuery: CONTRATOS,
     locations: ["Crédito › Contratos y documentos", "Crédito › Garantías (vehículo)"],
   },
   "autorizacion-efectivo": {
@@ -117,7 +119,8 @@ export interface FieldSpec {
   access: string;
 }
 
-const f = (id: string, label: string, origin: FieldOrigin, kind: FieldKind, required: boolean, source: string, access: string, editable?: boolean): FieldSpec => ({ id, label, origin, kind, required, source, access, editable });
+/** Todos los campos se pueden corregir a mano en el documento (sólo en ese documento: el expediente no cambia). */
+const f = (id: string, label: string, origin: FieldOrigin, kind: FieldKind, required: boolean, source: string, access: string, editable = true): FieldSpec => ({ id, label, origin, kind, required, source, access, editable });
 
 const CREDIT_TERMS = (q: string): FieldSpec[] => [
   f("Fecha", "Fecha del préstamo", "Financiero", "date", true, "Crédito · fecha de otorgamiento", `${q}.Fecha (Clientes.Fecha)`),
@@ -643,6 +646,18 @@ export function resolveOfficialDoc(st: DemoState, company: CompanyId | "consolid
     } else if (spec.kind === "date") {
       if (!isIso(t)) {
         r.blockers.push(`${spec.label}: fecha inválida.`);
+        continue;
+      }
+    } else if (spec.kind === "rate" || spec.kind === "percent") {
+      const n = t.replace(/[%\s]/g, "");
+      if (!/^\d{1,3}(\.\d{1,4})?$/.test(n)) {
+        r.blockers.push(`${spec.label}: porcentaje inválido.`);
+        continue;
+      }
+      val = n;
+    } else if (spec.kind === "int") {
+      if (!/^\d{1,4}$/.test(t)) {
+        r.blockers.push(`${spec.label}: número inválido.`);
         continue;
       }
     } else if (t.length > 200) {

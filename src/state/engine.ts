@@ -269,7 +269,7 @@ async function runActionInner(user: SessionUser, company: CompanyContext, name: 
     try {
       await tx(async (c) => {
         await c.query("SELECT pg_advisory_xact_lock(728002)");
-        await persistDiff(c, patch, user.id, ip);
+        await persistDiff(c, patch, user.id || null, ip);
       });
     } catch (e) {
       invalidate();

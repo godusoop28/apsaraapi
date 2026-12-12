@@ -8,10 +8,11 @@ import { strToU8, zipSync, unzipSync, strFromU8 } from "fflate";
 import { makeActions } from "../src/domain/actions";
 import { COMPANIES } from "../src/domain/config";
 import { amountInWords, pesosPhrase } from "../src/domain/amount-words";
-import { formatValue, officialAvailable, officialFileName, pickWordTemplate, resolutionDigest, resolveOfficialDoc, type OfficialContext } from "../src/domain/officialdocs";
+import { formatValue, OFFICIAL_TYPES, officialAvailable, officialFileName, pickWordTemplate, resolutionDigest, resolveOfficialDoc, type OfficialContext } from "../src/domain/officialdocs";
 import { normalizeTemplate } from "../src/docs/normalize";
 import { renderTemplate } from "../src/docs/render";
 import { DOCX_MIME } from "../src/docs/ooxml";
+import { bundledFile, bundledManifest } from "../src/docs/bundled";
 import type { DemoState, DocTemplate } from "../src/domain/types";
 
 /* ------------------------------------------------ Datos ficticios ------------------------------------------------ */
@@ -304,13 +305,20 @@ test("15 · calendario pendiente de validar y tasa no mensual bloquean el docume
   assert.ok(r.officialBlockers.some((x) => /mensual/i.test(x)));
 });
 
-test("16 · datos obligatorios faltantes se reportan y los campos financieros no se sobreescriben", () => {
+test("16 · todos los campos se pueden editar en el documento; faltantes se completan a mano; el expediente no cambia", () => {
   const st = state();
   (st.clients.find((c) => c.id === "cl1") as { address: { street: string } }).address.street = "";
-  const r = resolve("apsara", { type: "pagare-oficial", sourceId: "cr1", manual: { Monto: "1.00", Nombre: "OTRA PERSONA" } }, st);
-  assert.ok(r.missing.length > 0);
-  assert.equal(r.values.Monto, "10000000", "el monto del crédito no se acepta desde el navegador");
-  assert.equal(r.values.Nombre, "CLIENTE FICTICIO APSARA");
+  const falta = resolve("apsara", { type: "pagare-oficial", sourceId: "cr1" }, st);
+  assert.ok(falta.missing.length > 0);
+  const r = resolve("apsara", { type: "pagare-oficial", sourceId: "cr1", manual: { Monto: "1,500.00", Nombre: "OTRA PERSONA", Direccion: "CALLE CAPTURADA 9", TasaInteres: "3.5 %" } }, st);
+  assert.ok(r.ok, r.blockers.join());
+  assert.equal(r.missing.length, 0);
+  assert.equal(r.values.Monto, "150000");
+  assert.equal(r.values.Nombre, "OTRA PERSONA");
+  assert.equal(r.values.TasaInteres, "3.5");
+  assert.ok(r.warnings.some((w) => /expediente indica/.test(w)), "un cambio financiero se advierte");
+  assert.equal(st.credits.find((c) => c.id === "cr1")!.principalCents, 10_000_000, "el expediente no cambia");
+  assert.equal(resolve("apsara", { type: "pagare-oficial", sourceId: "cr1", manual: { TasaInteres: "abc" } }).ok, false, "un porcentaje inválido se rechaza");
 });
 
 test("17 · nombre de archivo y tipo MIME", () => {
@@ -470,9 +478,52 @@ import { converterPath, docxToPdf } from "../src/docs/pdf";
 
 // Se ejecuta sólo donde LibreOffice está instalado (el mismo programa que usaría producción). Si no está, la prueba
 // se reporta como OMITIDA, no como aprobada.
+test("27 · formatos de fábrica: los 16 están empaquetados, sin macros ni imágenes sin sanitizar, y se llenan sin marcadores", () => {
+  const manifest = bundledManifest();
+  for (const cid of ["apsara", "ashir"] as const) for (const t of OFFICIAL_TYPES) if (officialAvailable(t, cid)) assert.ok(manifest.some((m) => m.company === cid && m.type === t), `${cid} · ${t} empaquetado`);
+  const ctxs: Record<string, OfficialContext> = {
+    "solicitud-credito-pf": { type: "solicitud-credito-pf", sourceId: "cr1" },
+    "solicitud-credito-pm": { type: "solicitud-credito-pm", sourceId: "cr2" },
+    "pagare-oficial": { type: "pagare-oficial", sourceId: "cr1" },
+    "compraventa-vehiculo": { type: "compraventa-vehiculo", sourceId: "cr1", guaranteeId: "g1", manual: { PrecioCompraventa: "100000", ImportePago: "100000", FechaPago: "2026-12-15", FechaFirma: "2026-12-11" } },
+    "autorizacion-efectivo": { type: "autorizacion-efectivo", sourceId: "cr1" },
+    "recibo-efectivo": { type: "recibo-efectivo", sourceId: "cr1", operationId: "cm1" },
+    "solicitud-inversion": { type: "solicitud-inversion", sourceId: "in1" },
+    "contrato-mutuo": { type: "contrato-mutuo", sourceId: "in1", manual: { Asesor: "REPRESENTANTE FICTICIO" } },
+  };
+  for (const m of manifest) {
+    assert.deepEqual(m.issues, [], `${m.file} sin problemas técnicos`);
+    const buf = bundledFile(m);
+    const files = unzipSync(buf);
+    assert.ok(!Object.keys(files).some((k) => /vbaProject|comments/i.test(k)), `${m.file} sin macros ni comentarios`);
+    const base = ctxs[m.type];
+    const pre = m.company === "ashir" ? "s" : "";
+    const ctx = { ...base, sourceId: pre + base.sourceId, guaranteeId: base.guaranteeId && pre + base.guaranteeId, operationId: base.operationId && pre + base.operationId };
+    const r = resolve(m.company, ctx);
+    assert.ok(r.ok && !r.error, `${m.file}: ${r.error ?? r.blockers.join()}`);
+    const out = renderTemplate(buf, { values: r.values, kinds: r.kinds, rows: r.rows, draft: false });
+    assert.ok(!/\{\{/.test(visible(out)), `${m.file} sin marcadores`);
+  }
+});
+
 test("26 · conversión real DOCX → PDF con LibreOffice", { skip: converterPath() ? false : "LibreOffice no está instalado en este equipo" }, async () => {
   const tpl = normalizeTemplate(pagareDocx(), "pagare-oficial", "apsara").docx;
   const r = resolve("apsara", { type: "pagare-oficial", sourceId: "cr1" });
   const pdf = await docxToPdf(renderTemplate(tpl, { values: r.values, kinds: r.kinds, rows: r.rows, draft: true }));
   assert.ok(pdf && Buffer.from(pdf.subarray(0, 5)).toString("latin1") === "%PDF-");
+});
+
+test("28 · formato de fábrica se instala como oficial y genera sin leyenda de prueba ni aprobación manual", () => {
+  const h = harness();
+  const { issues: _i, ...input } = tplInput();
+  void _i;
+  const r = h.a.installBundledTemplate(input);
+  assert.ok(r.ok);
+  const tpl = pickWordTemplate(h.get().templates ?? [], "apsara", "pagare-oficial")!;
+  assert.equal(tpl.status, "Oficial");
+  assert.equal(tpl.review, "Aprobada");
+  const res = resolve("apsara", { type: "pagare-oficial", sourceId: "cr1" }, h.get());
+  const reg = h.a.registerWordDocument({ ctx: { type: "pagare-oficial", sourceId: "cr1" }, templateId: tpl.id, digest: resolutionDigest(res), context: "Crédito", files });
+  assert.ok(reg.ok, reg.reason);
+  assert.equal(h.get().generatedDocs.at(-1)!.status, "Emitido");
 });

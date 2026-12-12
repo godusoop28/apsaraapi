@@ -397,6 +397,23 @@ export const ACTIONS: Record<string, ActionSpec> = {
       }),
     ]),
   },
+  // Formatos de fábrica (carpeta templates/): sólo los instala la API al arrancar.
+  installBundledTemplate: {
+    module: "Plantillas",
+    perm: "administrar",
+    internal: true,
+    args: z.tuple([
+      z.object({
+        type: officialDocType,
+        fileId,
+        sha256: z.string().regex(/^[a-f0-9]{64}$/),
+        size: z.number().int().min(1).max(8 * 1024 * 1024),
+        source: z.object({ name: str(160), sha256: z.string().regex(/^[a-f0-9]{64}$/) }),
+        tokens: z.array(z.string().max(60)).max(400),
+        observations: z.array(z.string().max(600)).max(20),
+      }),
+    ]),
+  },
   approveTemplate: { module: "Plantillas", perm: "administrar", args: z.tuple([z.string().regex(/^tpl-[a-z-]+-(apsara|ashir)-w[0-9]{1,4}$/), str(500)]) },
   registerWordDocument: {
     module: "Documentos",

@@ -12,7 +12,11 @@ Ver la descripción funcional y la matriz de campos en `apsaraweb/docs/DOCUMENTO
 | `POST /documents/generate` `{company, ctx, context}` | Documentos / crear | Genera, guarda y registra en el historial (acción interna `registerWordDocument`). 409/422 si hay bloqueos; 423 si la plantilla conserva imágenes sin sanitizar. |
 | `GET /documents/:id/docx\|pdf` | Documentos / consultar | Descarga del archivo emitido (no se regenera). |
 
-`ctx = {type, sourceId, guaranteeId?, operationId?, guarantorId?, asOf?, manual?}`. Sólo se aceptan campos manuales marcados como editables; los datos financieros se resuelven en el servidor (`resolveOfficialDoc`).
+`ctx = {type, sourceId, guaranteeId?, operationId?, guarantorId?, asOf?, manual?}`. Todos los campos se pueden corregir a mano (`manual`); el servidor valida importes, fechas, tasas y números, resuelve el resto desde el expediente (`resolveOfficialDoc`) y el expediente no cambia.
+
+## Formatos de fábrica
+
+`templates/<empresa>/<tipo>.docx` + `templates/manifest.json`: los 16 Word entregados por la empresa ya normalizados (`npx tsx tools/bundle-templates.ts <carpeta>` los regenera). Al arrancar, `seedBundledTemplates` (`src/docs/bundled.ts`) verifica cada archivo contra su huella y que no conserve imágenes sin sanitizar, lo guarda en `file_blobs` y lo registra como plantilla **Oficial** con la acción interna `installBundledTemplate`, salvo que la empresa ya tenga una oficial incorporada a mano o la misma versión de fábrica. Un error al instalar no impide arrancar.
 
 ## Módulos
 

@@ -1815,6 +1815,35 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
       return result;
     },
 
+    /**
+     * Formato oficial de fábrica: los Word entregados por la empresa vienen ya normalizados con el sistema (carpeta
+     * templates/ de la API) y se instalan al arrancar como plantilla oficial, sin que un administrador tenga que
+     * incorporarlos. Sólo lo invoca la API (acción interna); si la empresa ya tiene una oficial incorporada a mano, no se llama.
+     */
+    installBundledTemplate(t: { type: OfficialDocType; fileId: string; sha256: string; size: number; source: { name: string; sha256: string }; tokens: string[]; observations: string[] }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s) => {
+        const cid = getCompany();
+        if (cid === "consolidado" || !OFFICIAL_FORMATS[t.type] || !officialAvailable(t.type, cid)) {
+          result = { ok: false, reason: "La empresa no tiene un formato oficial de ese tipo." };
+          return s;
+        }
+        const same = (s.templates ?? []).filter((x) => x.format === "word" && x.type === t.type && x.companyId === cid);
+        const major = same.reduce((x, y) => Math.max(x, Number.parseInt(y.version, 10) || 0), 0) + 1;
+        const id = `tpl-${t.type}-${cid}-w${major}`;
+        const at = nowStamp();
+        const tpl: DocTemplate = {
+          id, companyId: cid, type: t.type, title: OFFICIAL_FORMATS[t.type].label, version: `${major}.0`, status: "Oficial", body: "",
+          requiredFields: OFFICIAL_FIELDS[t.type].filter((x) => x.required).map((x) => x.id), updatedAt: at, updatedBy: actor(),
+          format: "word", fileId: t.fileId, sha256: t.sha256, size: t.size, source: t.source, tokens: t.tokens, issues: [], observations: t.observations,
+          review: "Aprobada", approvedBy: actor(), approvedAt: at, approvalNote: "Formato oficial entregado por la empresa, incluido en el sistema.",
+        };
+        result = { ok: true, id };
+        return audit({ ...s, templates: [...(s.templates ?? []), tpl] }, { companyId: cid, module: "Plantillas", action: "Formato oficial instalado", folio: id, detail: `${OFFICIAL_FORMATS[t.type].label} · v${tpl.version} · oficial`, result: "Éxito" });
+      });
+      return result;
+    },
+
     /** Aprueba un formato Word recibido como plantilla oficial (después de revisar mapeo, datos residuales y observaciones). */
     approveTemplate(id: string, note: string): WriteResult {
       let result: WriteResult = { ok: false, reason: "" };

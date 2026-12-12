@@ -109,7 +109,7 @@ export async function insertAudit(c: PoolClient | typeof pool, events: AuditEven
   }
 }
 
-export async function persistDiff(c: PoolClient, d: Diff, userId: string, ip: string | null) {
+export async function persistDiff(c: PoolClient, d: Diff, userId: string | null, ip: string | null) {
   for (const t of TABLES) {
     const ups = d.upserts[t.key];
     if (ups?.length) await upsertEntities(c, t.key, ups);
