@@ -444,3 +444,66 @@ test("modalidades: intereses normales, saldos insolutos y pagos fijos según las
   assert.equal(cap.reduce((x, r) => x + r.originalCents, 0), PESOS(120_000));
   assert.equal(accessFixedPaymentTerm(PESOS(120_000), R3, PESOS(3_600)), null); // no cubre el interés
 });
+
+/* ------------------------- Auditoría final: pagos fijos e inversiones ------------------------- */
+
+const fixedCredit = (h: ReturnType<typeof harness>, fixedPaymentCents: number, rate: { value: number; period: "mensual" | "anual" }, principalCents = PESOS(10_000)) =>
+  h.a.addCredit({
+    credit: { clientId: "cl1", channel: "transferencia", mode: "pago_fijo", fixedPaymentCents, creditType: "Prueba", startDate: "2025-01-01", principalCents, term: 6, termUnit: "meses", rate, lateRate: { value: 10, period: "mensual" }, promoterIds: [] } as never,
+    guarantees: [],
+    extras: [],
+  });
+
+test("33 · pagos fijos: rechazo de pagos insuficientes y plazos fuera de límite, sin crear nada", () => {
+  const h = harness(state([], []));
+  const before = h.get().credits.length;
+  // Interés del primer mes = $300 (3 % mensual sobre $10,000): un pago igual no amortiza.
+  assert.equal(fixedCredit(h, PESOS(300), { value: 3, period: "mensual" }), "", "el rechazo no debe devolver un id");
+  // Tasa ANUAL 36 % = 3 % mensual: un pago de $400 sí cubre el interés (antes se comparaba contra 36 % del capital).
+  assert.notEqual(fixedCredit(h, PESOS(400), { value: 36, period: "anual" }), "");
+  // 1 % mensual con pago de $100.01: el plazo resultante (~925 meses) excede el límite.
+  assert.equal(fixedCredit(h, PESOS(100.01), { value: 1, period: "mensual" }), "");
+  assert.equal(h.get().credits.length, before + 1);
+  assert.ok(h.get().audit.some((e) => e.result !== "Éxito" && /plazo fuera de límites/.test(e.detail)));
+});
+
+test("34 · pagos fijos: tasa cero y pago mayor que el capital no dejan residuos", () => {
+  const h = harness(state([], []));
+  const sum = (id: string) => h.get().installments.filter((r) => r.creditId === id && r.kind === "capital");
+  const zero = fixedCredit(h, PESOS(1_000), { value: 0, period: "mensual" });
+  assert.equal(sum(zero).length, 10);
+  assert.equal(sum(zero).reduce((x, r) => x + r.originalCents, 0), PESOS(10_000));
+  assert.ok(h.get().installments.filter((r) => r.creditId === zero && r.kind === "interes").every((r) => r.originalCents === 0));
+  const big = fixedCredit(h, PESOS(20_000), { value: 3, period: "mensual" });
+  assert.equal(sum(big).length, 1);
+  assert.equal(sum(big)[0].originalCents, PESOS(10_000), "el último pago liquida exactamente el saldo");
+  for (const id of [zero, big]) assert.equal(h.get().credits.find((c) => c.id === id)?.scheduleReview?.status, "Pendiente de validar");
+});
+
+test("35 · inversión: movimiento o cambio fuera del inicio de mes queda «Pendiente de validar»; en fecha de mes no", () => {
+  const inv = investment({ term: 12 });
+  const h = harness(state([inv], [opening(inv)]));
+  assert.ok(h.a.registerInvestmentMovement({ investmentId: inv.id, type: "Aportación", paidAt: "2025-03-01", amountCents: PESOS(1_000), method: "transferencia", accountId: "ac1", notes: "" }).ok);
+  assert.equal(h.get().investments[0].scheduleReview, undefined, "en la fecha del mes no se marca");
+  assert.ok(h.a.registerInvestmentMovement({ investmentId: inv.id, type: "Aportación", paidAt: "2025-03-15", amountCents: PESOS(1_000), method: "transferencia", accountId: "ac1", notes: "" }).ok);
+  const rv = h.get().investments[0].scheduleReview;
+  assert.equal(rv?.status, "Pendiente de validar");
+  assert.ok(rv?.rules.some((r) => /ActRendMen2A/.test(r)));
+  // Un cambio de tasa fuera de fecha no duplica la regla y conserva el historial de condiciones.
+  assert.ok(h.a.modifyInvestmentConditions({ investmentId: inv.id, effectiveDate: "2025-06-10", rate: { value: 1.8, period: "mensual" }, reason: "Prueba fuera de fecha" }).ok);
+  const after = h.get().investments[0];
+  assert.equal(after.scheduleReview?.rules.filter((r) => /ActRendMen2A/.test(r)).length, 1);
+  assert.equal(after.conditions?.length, 1);
+  assert.equal(after.conditions?.[0].previous.rate?.value, 2);
+});
+
+test("36 · redondeo: medio centavo exacto, mitad hacia arriba (sistema) frente a bancario (Access) — diferencia documentada", async () => {
+  const { divBankers, divHalfUp } = await import("../src/domain/money");
+  // 0.5, 1.5, 2.5 centavos
+  assert.deepEqual([1n, 3n, 5n].map((n) => Number(divHalfUp(n, 2n))), [1, 2, 3]);
+  assert.deepEqual([1n, 3n, 5n].map((n) => Number(divBankers(n, 2n))), [0, 2, 2]);
+  // Capital $1,234.50 × 2 % = $24.69 exacto: sin medio centavo ambos criterios coinciden.
+  assert.equal(monthlyInterestCents(123_450, R2), 2_469);
+  // $1,234.25 × 2 % = $24.685: aquí difieren por 1 centavo (sistema 24.69; Access con Currency bancario guardaría 24.685 y redondearía al mostrar).
+  assert.equal(monthlyInterestCents(123_425, R2), 2_469);
+});

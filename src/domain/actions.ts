@@ -1,4 +1,5 @@
 import { addMonths, CUTOFF, money, nowStamp, nowTime } from "./format";
+import { accessFixedPaymentTerm, monthlyInterestCents } from "./money";
 import { CONCEPT_ACCOUNTS, cashModeOf, COMPANIES } from "./config";
 import { accountMovements, isExpenseKind, lateFeeDue } from "./finance";
 import { bankFingerprint } from "./recon";
@@ -17,6 +18,7 @@ import {
   type YieldRow,
 } from "./selectors";
 import { defaultTemplates, missingFields, pickTemplate, templateData, TEMPLATE_LABEL } from "./templates";
+import { OFFICIAL_FIELDS, OFFICIAL_FORMATS, officialAvailable, resolutionDigest, resolveOfficialDoc, snapshotOf, type OfficialContext, type OfficialDocType } from "./officialdocs";
 import type {
   Allocation,
   AuditEvent,
@@ -86,6 +88,17 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
     const n = s.seq.audit + 1;
     return { ...s, seq: { ...s.seq, audit: n }, audit: [{ id: `ev${n}`, at: e.at ?? nowStamp(), actor: e.actor ?? actor(), ...e }, ...s.audit] };
   };
+  /** Inversión con un criterio aún no aprobado: queda «Pendiente de validar» (simulación) y conserva el historial de reglas. */
+  const markInvestmentPending = (s: DemoState, invId: string, rule: string): DemoState => ({
+    ...s,
+    investments: s.investments.map((i) => {
+      if (i.id !== invId) return i;
+      const prev = i.scheduleReview;
+      const rules = prev?.rules?.includes(rule) ? prev.rules : [...(prev?.rules ?? []), rule];
+      return { ...i, scheduleReview: { status: "Pendiente de validar" as const, rules, generatedBy: prev?.generatedBy ?? actor(), generatedAt: prev?.generatedAt ?? nowStamp(), notes: prev?.notes } };
+    }),
+  });
+  const OFF_PERIOD_RULE = "Movimiento o cambio con fecha fuera del inicio de un mes de la inversión: el sistema lo aplica desde el mes siguiente sin prorrateo. Access tenía un prorrateo por días (ActRendMen2A/2B); el tratamiento de ese mes requiere confirmación de la empresa.";
   const bump = (s: DemoState, cid: CompanyId, k: keyof DemoState["seq"]["apsara"]) => {
     const n = (s.seq[cid][k] ?? 0) + 1;
     return { n, seq: { ...s.seq, [cid]: { ...s.seq[cid], [k]: n } } as DemoState["seq"] };
@@ -532,7 +545,7 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         const key = lk || legacyStyleKey(s.credits, cid, () => uniqueKey(s.credits, cid, (k) => `${prefix(s, cid)}-CR-${pad(k, 3)}`, n));
         const { notes, ...rest } = input.credit;
         if (rest.mode !== "pago_fijo") delete rest.fixedPaymentCents;
-        else if (rest.fixedPaymentCents != null && !(Number.isInteger(rest.fixedPaymentCents) && rest.fixedPaymentCents > 0)) return rejected(s, "Créditos", "Pago fijo inválido");
+        else if (rest.fixedPaymentCents != null && !(Number.isInteger(rest.fixedPaymentCents) && rest.fixedPaymentCents > 0)) return ((id = ""), rejected(s, "Créditos", "Pago fijo inválido"));
         const credit: Credit = {
           ...rest,
           id,
@@ -547,6 +560,13 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           disbursementAccountId: rest.disbursementAccountId && s.accounts.some((x) => x.id === rest.disbursementAccountId && x.companyId === cid) ? rest.disbursementAccountId : undefined,
           demo: true,
         };
+        // Pagos fijos: se valida ANTES de generar el calendario. El pago debe cubrir el interés del primer mes (tasa mensual
+        // exacta; una tasa anual se divide entre 12) y el plazo resultante (fórmula de AnexarCapital1C) debe ser razonable.
+        if (credit.mode === "pago_fijo" && credit.fixedPaymentCents) {
+          if (credit.fixedPaymentCents <= monthlyInterestCents(credit.principalCents, credit.rate)) return ((id = ""), rejected(s, "Créditos", "El pago fijo no cubre el interés del primer mes"));
+          const nPagos = accessFixedPaymentTerm(credit.principalCents, credit.rate, credit.fixedPaymentCents);
+          if (nPagos == null || nPagos > 600) return ((id = ""), rejected(s, "Créditos", "El pago fijo produce un plazo fuera de límites (más de 600 meses)"));
+        }
         const rows = buildSchedule({
           creditId: id,
           companyId: cid,
@@ -567,7 +587,6 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           credit.term = capRows.length;
           credit.dueDate = addMonths(credit.startDate, credit.term);
         }
-        if (credit.mode === "pago_fijo" && credit.fixedPaymentCents && credit.fixedPaymentCents <= Math.round((credit.principalCents * credit.rate.value) / 100)) return rejected(s, "Créditos", "El pago fijo no cubre el interés del primer mes");
         let gseq = s.seq[cid].guarantee;
         const guarantees: Guarantee[] = input.guarantees.map((g) => {
           gseq += 1;
@@ -793,6 +812,7 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         if (v.method === "efectivo" && im === "caja") {
           s = addCash(s, { companyId: cid, date: v.paidAt, time: "17:30", direction: v.type === "Aportación" ? "entrada" : "salida", origin: v.type === "Aportación" ? "Inversión" : v.type === "Rendimiento" ? "Rendimiento" : "Retiro", concept: `${v.type} ${inv.key}`, party: investor.name, reference: mv.folio, sourceType: "investmentMovement", sourceId: id, amountCents: v.amountCents, operator: actor() });
         }
+        if (offPeriod && sign !== 0) s = markInvestmentPending(s, inv.id, OFF_PERIOD_RULE);
         result = { ok: true, id };
         const capTxt = sign !== 0 ? ` · capital ${fmt(capitalBefore)} → ${fmt(capitalBefore + sign * v.amountCents)}${offPeriod ? " (rige desde el mes siguiente)" : ""}` : "";
         const appTxt = applications?.length ? ` · meses ${applications.map((a) => a.n).join(", ")}` : "";
@@ -861,7 +881,8 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           offPeriod,
         };
         result = { ok: true, id };
-        const ns = { ...s, seq, investmentMovements: [...s.investmentMovements, mv] };
+        let ns: DemoState = { ...s, seq, investmentMovements: [...s.investmentMovements, mv] };
+        if (offPeriod) ns = markInvestmentPending(ns, inv.id, OFF_PERIOD_RULE);
         return audit(ns, { companyId: cid, module: "Inversiones", action: "Reinversión de rendimientos", folio: inv.key, detail: `${mv.folio} · ${fmt(total)} · meses ${v.applications.map((a) => a.n).join(", ")} · capital ${fmt(before)} → ${fmt(before + total)}${offPeriod ? " (rige desde el mes siguiente)" : ""} · sin movimiento de dinero`, result: "Éxito" });
       });
       return result;
@@ -947,9 +968,10 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           updatedAt: nowStamp(),
         };
         result = { ok: true, id: cond.id };
-        const ns = { ...s, investments: s.investments.map((x) => (x.id === inv.id ? updated : x)) };
+        let ns: DemoState = { ...s, investments: s.investments.map((x) => (x.id === inv.id ? updated : x)) };
+        if (cond.offPeriod) ns = markInvestmentPending(ns, inv.id, OFF_PERIOD_RULE);
         const parts = [next.rate && `tasa ${previous.rate!.value}% → ${next.rate.value}%`, next.term != null && `plazo ${previous.term} → ${next.term} meses`, next.frequency && `frecuencia ${previous.frequency} → ${next.frequency}${step && next.frequency === "Personalizada" ? ` (${step} meses)` : ""}`].filter(Boolean).join("; ");
-        return audit(ns, { companyId: cid, module: "Inversiones", action: "Cambio de condiciones", folio: inv.key, detail: `${parts} · desde ${v.effectiveDate}${cond.offPeriod ? " (fuera de la fecha mensual: rige desde el mes siguiente)" : ""} · ${cond.reason}`, result: "Éxito" });
+        return audit(ns, { companyId: cid, module: "Inversiones", action: "Cambio de condiciones", folio: inv.key, detail: `${parts} · desde ${v.effectiveDate}${cond.offPeriod ? " (fuera de la fecha mensual: se aplica desde el mes siguiente, pendiente de confirmar)" : ""} · ${cond.reason}`, result: "Éxito" });
       });
       return result;
     },
@@ -1729,8 +1751,9 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           return rejected(s, "Documentos", g);
         }
         result = { ok: true, id };
-        const ns = { ...s, generatedDocs: s.generatedDocs.map((x) => (x.id === id ? { ...x, status: "Cancelado" as const } : x)) };
-        return audit(ns, { companyId: d.companyId, module: "Documentos", action: "Documento cancelado", folio: d.folio, detail: reason, result: "Éxito" });
+        // Cancelación documental: no toca el crédito, la inversión, cobros ni movimientos. El archivo emitido se conserva.
+        const ns = { ...s, generatedDocs: s.generatedDocs.map((x) => (x.id === id ? { ...x, status: "Cancelado" as const, cancelReason: reason.slice(0, 1000), cancelledBy: actor(), cancelledAt: nowStamp() } : x)) };
+        return audit(ns, { companyId: d.companyId, module: "Documentos", action: "Documento cancelado", folio: d.folio, detail: reason.slice(0, 200), result: "Éxito" });
       });
       return result;
     },
@@ -1758,6 +1781,117 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         const tpl: DocTemplate = { id, companyId: t.companyId, type: t.type, title: t.title, version, status: t.status, body: t.body, requiredFields: t.requiredFields, updatedAt: nowStamp(), updatedBy: actor() };
         result = { ok: true, id };
         return audit({ ...s, templates: [...(s.templates ?? []), tpl] }, { companyId: t.companyId === "ambas" ? "sistema" : t.companyId, module: "Plantillas", action: "Versión de plantilla", folio: id, detail: `${TEMPLATE_LABEL[t.type]} · v${version} · ${t.status}`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /**
+     * Formato oficial en Word recibido de la empresa (sólo desde la ruta /api/templates/word, que ya lo normalizó y guardó).
+     * Queda como «Borrador · Pendiente de aprobación»: recibir un archivo no lo vuelve oficial.
+     */
+    registerWordTemplate(t: { type: OfficialDocType; fileId: string; sha256: string; size: number; source: { name: string; sha256: string }; tokens: string[]; issues: string[]; observations: string[] }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s) => {
+        const cid = getCompany();
+        if (cid === "consolidado") {
+          result = { ok: false, reason: "Seleccione APSARA o ASHIR para incorporar el formato." };
+          return s;
+        }
+        if (!OFFICIAL_FORMATS[t.type] || !officialAvailable(t.type, cid)) {
+          result = { ok: false, reason: `La empresa no tiene un formato oficial de ese tipo: no se toma el de la otra empresa.` };
+          return rejected(s, "Plantillas", "Formato de un tipo no entregado por la empresa");
+        }
+        const same = (s.templates ?? []).filter((x) => x.format === "word" && x.type === t.type && x.companyId === cid);
+        const major = same.reduce((x, y) => Math.max(x, Number.parseInt(y.version, 10) || 0), 0) + 1;
+        const id = `tpl-${t.type}-${cid}-w${major}`;
+        const tpl: DocTemplate = {
+          id, companyId: cid, type: t.type, title: OFFICIAL_FORMATS[t.type].label, version: `${major}.0`, status: "Borrador", body: "",
+          requiredFields: OFFICIAL_FIELDS[t.type].filter((x) => x.required).map((x) => x.id), updatedAt: nowStamp(), updatedBy: actor(),
+          format: "word", fileId: t.fileId, sha256: t.sha256, size: t.size, source: t.source, tokens: t.tokens, issues: t.issues, observations: t.observations, review: "Pendiente de aprobación",
+        };
+        result = { ok: true, id };
+        return audit({ ...s, templates: [...(s.templates ?? []), tpl] }, { companyId: cid, module: "Plantillas", action: "Formato oficial incorporado", folio: id, detail: `${OFFICIAL_FORMATS[t.type].label} · v${tpl.version} · pendiente de aprobación${t.issues.length ? ` · ${t.issues.length} problema(s) técnico(s)` : ""}`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /** Aprueba un formato Word recibido como plantilla oficial (después de revisar mapeo, datos residuales y observaciones). */
+    approveTemplate(id: string, note: string): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s) => {
+        const t = (s.templates ?? []).find((x) => x.id === id);
+        if (!t || t.format !== "word") {
+          result = { ok: false, reason: "Plantilla inexistente." };
+          return s;
+        }
+        if (t.companyId !== getCompany()) {
+          result = { ok: false, reason: "La plantilla pertenece a otra empresa." };
+          return rejected(s, "Plantillas", "Aprobación de plantilla de otra empresa");
+        }
+        if (t.status === "Oficial") {
+          result = { ok: false, reason: "La plantilla ya es oficial." };
+          return s;
+        }
+        if (t.issues?.length) {
+          result = { ok: false, reason: `La plantilla tiene problemas técnicos sin resolver: ${t.issues.join(" ")}` };
+          return s;
+        }
+        if (note.trim().length < 3) {
+          result = { ok: false, reason: "Indique quién autorizó el formato o la referencia de la aprobación." };
+          return s;
+        }
+        result = { ok: true, id };
+        const ns = { ...s, templates: s.templates.map((x) => (x.id === id ? { ...x, status: "Oficial" as const, review: "Aprobada" as const, approvedBy: actor(), approvedAt: nowStamp(), approvalNote: note.trim().slice(0, 500) } : x)) };
+        return audit(ns, { companyId: t.companyId as CompanyId, module: "Plantillas", action: "Formato aprobado como oficial", folio: id, detail: `${t.title} · v${t.version}`, result: "Éxito" });
+      });
+      return result;
+    },
+
+    /**
+     * Registra un documento Word ya generado por la API (ruta /api/documents/generate). Los datos se vuelven a resolver aquí,
+     * en el servidor, desde el expediente: el navegador sólo envía el expediente, las selecciones y los campos manuales.
+     * No registra movimientos financieros ni modifica el expediente.
+     */
+    registerWordDocument(v: { ctx: OfficialContext; templateId: string; digest: string; context: string; files: { docx: string; docxName: string; docxSha256: string; pdf?: string; pdfName?: string } }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s0) => {
+        let s = s0;
+        const cid = getCompany();
+        if (cid === "consolidado") {
+          result = { ok: false, reason: "Seleccione APSARA o ASHIR." };
+          return s;
+        }
+        const r = resolveOfficialDoc(s, cid, v.ctx);
+        if (r.error || !r.ok) {
+          result = { ok: false, reason: r.error ?? r.blockers.join(" ") };
+          return rejected(s, "Documentos", r.error ?? "Documento con selección pendiente");
+        }
+        const tpl = (s.templates ?? []).find((x) => x.id === v.templateId && x.format === "word" && x.companyId === cid && x.type === v.ctx.type);
+        if (!tpl) {
+          result = { ok: false, reason: "No existe una plantilla disponible para esta empresa." };
+          return s;
+        }
+        if (resolutionDigest(r) !== v.digest) {
+          result = { ok: false, reason: "Los datos del expediente cambiaron mientras se generaba el documento. Genérelo de nuevo." };
+          return s;
+        }
+        const official = tpl.status === "Oficial";
+        if (official && (r.missing.length || r.officialBlockers.length)) {
+          result = { ok: false, reason: [r.missing.length ? `Faltan datos obligatorios: ${r.missing.join(", ")}.` : "", ...r.officialBlockers].filter(Boolean).join(" ") };
+          return rejected(s, "Documentos", "Documento oficial con datos incompletos o pendientes");
+        }
+        const a = bumpX(s, cid, "doc");
+        s = { ...s, seq: a.seq };
+        const id = `${IDP[cid]}gd${pad(a.n)}`;
+        const folio = `${prefix(s, cid)}-DOC-${pad(a.n)}`;
+        const doc: GeneratedDoc = {
+          id, companyId: cid, folio, type: v.ctx.type, templateId: tpl.id, templateVersion: tpl.version, templateStatus: tpl.status, sourceType: r.sourceType, sourceId: r.sourceId,
+          generatedAt: nowStamp(), generatedBy: actor(), snapshot: snapshotOf(r), status: official ? "Emitido" : "Prueba sin validez",
+          format: "word", files: v.files, refs: r.refs, rows: r.rows, manual: r.manual, context: v.context.slice(0, 60),
+        };
+        s = { ...s, generatedDocs: [...(s.generatedDocs ?? []), doc] };
+        result = { ok: true, id };
+        return audit(s, { companyId: cid, module: "Documentos", action: "Documento generado", folio, detail: `${OFFICIAL_FORMATS[v.ctx.type].label} · ${r.sourceKey} · plantilla ${tpl.version}${official ? "" : " (pendiente de aprobación: prueba sin validez)"}`, result: "Éxito" });
       });
       return result;
     },

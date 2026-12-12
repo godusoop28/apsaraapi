@@ -68,6 +68,18 @@ const csvMapping = z.object({
 });
 const templateType = z.enum(["solicitud-prestamo", "contrato-prestamo", "caratula", "pagare", "contrato-inversion", "addendum-inversion"]);
 const signedCents = z.number().int().min(-1e13).max(1e13);
+const officialDocType = z.enum(["solicitud-credito-pf", "solicitud-credito-pm", "pagare-oficial", "compraventa-vehiculo", "autorizacion-efectivo", "recibo-efectivo", "solicitud-inversion", "contrato-mutuo"]);
+const refId = z.string().min(1).max(80).regex(/^[A-Za-z0-9._:-]+$/);
+const fileId = z.string().regex(/^f-[a-f0-9]{24}$/);
+const officialCtx = z.object({
+  type: officialDocType,
+  sourceId: refId,
+  guaranteeId: refId.optional(),
+  operationId: refId.optional(),
+  guarantorId: refId.optional(),
+  asOf: isoDate.optional(),
+  manual: z.record(z.string().regex(/^[A-Za-z0-9]{1,40}$/), z.string().max(200)).optional(),
+});
 
 export interface ActionSpec {
   module: string;
@@ -363,6 +375,40 @@ export const ACTIONS: Record<string, ActionSpec> = {
         body: str(60_000).min(1),
         requiredFields: z.array(z.string().regex(/^[a-z0-9_]{1,40}$/)).max(80),
         status: z.enum(["Borrador", "Oficial"]),
+      }),
+    ]),
+  },
+
+  // ---- Formatos oficiales en Word: sólo desde /api/templates/word y /api/documents/generate (la API ya normalizó o generó el archivo) ----
+  registerWordTemplate: {
+    module: "Plantillas",
+    perm: "administrar",
+    internal: true,
+    args: z.tuple([
+      z.object({
+        type: officialDocType,
+        fileId,
+        sha256: z.string().regex(/^[a-f0-9]{64}$/),
+        size: z.number().int().min(1).max(8 * 1024 * 1024),
+        source: z.object({ name: str(160), sha256: z.string().regex(/^[a-f0-9]{64}$/) }),
+        tokens: z.array(z.string().max(60)).max(400),
+        issues: z.array(z.string().max(400)).max(100),
+        observations: z.array(z.string().max(600)).max(20),
+      }),
+    ]),
+  },
+  approveTemplate: { module: "Plantillas", perm: "administrar", args: z.tuple([z.string().regex(/^tpl-[a-z-]+-(apsara|ashir)-w[0-9]{1,4}$/), str(500)]) },
+  registerWordDocument: {
+    module: "Documentos",
+    perm: "crear",
+    internal: true,
+    args: z.tuple([
+      z.object({
+        ctx: officialCtx,
+        templateId: z.string().max(80),
+        digest: z.string().max(40),
+        context: str(60),
+        files: z.object({ docx: fileId, docxName: str(160), docxSha256: z.string().regex(/^[a-f0-9]{64}$/), pdf: fileId.optional(), pdfName: str(160).optional() }),
       }),
     ]),
   },

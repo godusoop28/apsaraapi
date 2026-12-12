@@ -788,7 +788,25 @@ export interface NotificationRead extends Owned {
 }
 
 /* ---------- Plantillas y documentos generados ---------- */
-export type TemplateType = "solicitud-prestamo" | "contrato-prestamo" | "caratula" | "pagare" | "contrato-inversion" | "addendum-inversion";
+/**
+ * Tipos de documento. Los seis primeros son borradores estructurales de texto; los siguientes son los FORMATOS OFICIALES
+ * en Word entregados por APSARA y ASHIR (ver officialdocs.ts), que se generan en la API a partir de la plantilla normalizada.
+ */
+export type TemplateType =
+  | "solicitud-prestamo"
+  | "contrato-prestamo"
+  | "caratula"
+  | "pagare"
+  | "contrato-inversion"
+  | "addendum-inversion"
+  | "solicitud-credito-pf"
+  | "solicitud-credito-pm"
+  | "pagare-oficial"
+  | "compraventa-vehiculo"
+  | "autorizacion-efectivo"
+  | "recibo-efectivo"
+  | "solicitud-inversion"
+  | "contrato-mutuo";
 
 export interface DocTemplate {
   id: string;
@@ -798,11 +816,30 @@ export interface DocTemplate {
   version: string;
   /** Una plantilla "Borrador" sólo genera documentos de prueba SIN validez contractual. */
   status: "Borrador" | "Oficial";
-  /** Texto con variables {{campo}}. No contiene cláusulas legales inventadas. */
+  /** Texto con variables {{campo}}. No contiene cláusulas legales inventadas. (Vacío en plantillas Word.) */
   body: string;
   requiredFields: string[];
   updatedAt: string;
   updatedBy: string;
+  /** «word»: formato oficial entregado por la empresa (DOCX normalizado guardado en la base). Sin valor: plantilla de texto. */
+  format?: "texto" | "word";
+  /** Archivo DOCX normalizado (file_blobs), sin macros ni conexión a Access. */
+  fileId?: string;
+  sha256?: string;
+  size?: number;
+  /** Archivo recibido de la empresa: sólo nombre y huella (el original no se guarda: contiene datos de ejemplo). */
+  source?: { name: string; sha256: string };
+  /** Campos dinámicos encontrados en la plantilla normalizada. */
+  tokens?: string[];
+  /** Problemas técnicos que impiden aprobarla (campos sin equivalencia, datos residuales…). */
+  issues?: string[];
+  /** Observaciones para la empresa (contradicciones jurídicas, consultas heredadas…). No impiden la aprobación técnica. */
+  observations?: string[];
+  /** Un formato recibido no es oficial hasta que un administrador lo aprueba. */
+  review?: "Pendiente de aprobación" | "Aprobada";
+  approvedBy?: string;
+  approvedAt?: string;
+  approvalNote?: string;
 }
 
 export interface GeneratedDoc extends Owned {
@@ -820,6 +857,20 @@ export interface GeneratedDoc extends Owned {
   snapshot: Record<string, string>;
   status: "Prueba sin validez" | "Emitido" | "Cancelado";
   addendum?: { reason: string; effectiveDate: string; changes: string };
+  /** «word»: documento generado desde un formato oficial; el archivo emitido queda guardado y no se regenera. */
+  format?: "word";
+  files?: { docx: string; docxName: string; docxSha256: string; pdf?: string; pdfName?: string };
+  /** Garantía, operación de efectivo, persona relacionada o fecha de condiciones usadas. */
+  refs?: { guaranteeId?: string; operationId?: string; guarantorId?: string; asOf?: string };
+  /** Filas de tablas dinámicas (p. ej. garantías) tal como se imprimieron. */
+  rows?: Record<string, Record<string, string>[]>;
+  /** Valores capturados a mano en el documento (no modifican el expediente). */
+  manual?: Record<string, string>;
+  /** Desde dónde se generó (Cliente, Crédito, Garantía, Caja…). */
+  context?: string;
+  cancelReason?: string;
+  cancelledBy?: string;
+  cancelledAt?: string;
 }
 
 export interface CashCut extends Owned {

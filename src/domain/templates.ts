@@ -17,6 +17,15 @@ export const TEMPLATE_LABEL: Record<TemplateType, string> = {
   pagare: "Pagaré",
   "contrato-inversion": "Contrato de inversión",
   "addendum-inversion": "Addendum de inversión",
+  // Formatos oficiales en Word entregados por la empresa (officialdocs.ts).
+  "solicitud-credito-pf": "Solicitud de crédito · persona física",
+  "solicitud-credito-pm": "Solicitud de crédito · persona moral",
+  "pagare-oficial": "Pagaré (formato oficial)",
+  "compraventa-vehiculo": "Contrato de compraventa de automóvil",
+  "autorizacion-efectivo": "Autorización de entrega de efectivo",
+  "recibo-efectivo": "Recibo de efectivo",
+  "solicitud-inversion": "Solicitud de inversión",
+  "contrato-mutuo": "Contrato de mutuo con interés",
 };
 
 export const CREDIT_TEMPLATES: TemplateType[] = ["solicitud-prestamo", "contrato-prestamo", "caratula", "pagare"];

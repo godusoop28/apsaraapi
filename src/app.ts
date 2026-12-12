@@ -6,6 +6,7 @@ import rateLimit from "express-rate-limit";
 import { allowedOrigins } from "./env";
 import { auth } from "./routes/auth";
 import { files } from "./routes/files";
+import { docs } from "./routes/docs";
 import { applications } from "./routes/applications";
 import { state } from "./routes/state";
 import { users } from "./routes/users";
@@ -30,7 +31,7 @@ export function buildApp() {
   const jsonFiles = express.json({ limit: "12mb" });
   const jsonImport = express.json({ limit: "3mb" });
   app.use((req, res, next) =>
-    req.path === "/api/files" ? jsonFiles(req, res, next) : req.path === "/api/actions/importBankStatement" ? jsonImport(req, res, next) : jsonSmall(req, res, next),
+    req.path === "/api/files" || req.path === "/api/templates/word" ? jsonFiles(req, res, next) : req.path === "/api/actions/importBankStatement" ? jsonImport(req, res, next) : jsonSmall(req, res, next),
   );
   app.use(cookieParser());
 
@@ -56,6 +57,7 @@ export function buildApp() {
   app.use("/api/users", requireAuth, requirePasswordFresh, users);
   app.use("/api/public", applications);
   app.use("/api", requireAuth, requirePasswordFresh, files);
+  app.use("/api", requireAuth, requirePasswordFresh, docs);
   app.use("/api", requireAuth, requirePasswordFresh, state);
 
   app.use((_req, res) => res.status(404).json({ error: "No encontrado" }));
