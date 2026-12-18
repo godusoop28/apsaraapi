@@ -233,6 +233,20 @@ export function collectionBreakdown(c: Collection, installments: Installment[]) 
   return out;
 }
 
+/**
+ * Saldo de capital del crédito antes y después de un cobro: saldo de capital vigente más el capital abonado por
+ * los cobros válidos posteriores (orden: fecha de pago, registro, hora y folio). Funciona también con los créditos
+ * migrados, cuyos pagos de Access no tienen cobro. Un cobro anulado o revertido no cambia el saldo.
+ */
+export function capitalBalanceAround(c: Collection, credit: Credit, installments: Installment[], collections: Collection[]) {
+  const ord = (x: Collection) => `${x.paidAt}|${x.recordedAt}|${x.time ?? ""}|${x.folio}`;
+  const later = collections.filter((x) => x.creditId === c.creditId && x.id !== c.id && !isVoid(x.status) && ord(x) > ord(c));
+  const current = summarizeCredit(credit, installments).capitalBalance;
+  const after = current + later.reduce((s, x) => s + collectionBreakdown(x, installments).capital, 0);
+  const before = after + (isVoid(c.status) ? 0 : collectionBreakdown(c, installments).capital);
+  return { before, after };
+}
+
 /* ---------- Inversiones ---------- */
 /**
  * Motor de rendimientos (interés simple, confirmado en la reunión del 11/12/2026):
