@@ -175,6 +175,28 @@ export const ACTIONS: Record<string, ActionSpec> = {
         .strict(),
     ]),
   },
+  updateCreditTerms: {
+    module: "Créditos",
+    perm: "autorizar",
+    args: z.tuple([
+      id,
+      z
+        .object({
+          principalCents: cents.optional(),
+          rate: rate.optional(),
+          lateRate: rate.optional(),
+          term: z.number().int().min(1).max(600).optional(),
+          startDate: isoDate.optional(),
+          firstDueDate: isoDate.optional(),
+          mode: z.enum(["capital_total", "saldos_insolutos", "pago_fijo"]).optional(),
+          capitalAtMaturity: z.boolean().optional(),
+          fixedPaymentCents: cents.optional(),
+        })
+        .strict(),
+      str(1000),
+      z.object({ kind: z.enum(["captura", "modificacion"]), effectiveDate: isoDate.optional() }).strict(),
+    ]),
+  },
   addGuarantee: { module: "Garantías", perm: "crear", args: z.tuple([guaranteeFields.extend({ creditId: id })]) },
   updateGuarantee: { module: "Garantías", perm: "editar", args: z.tuple([id, guaranteeFields.partial().strict()]) },
   addInvestor: { module: "Inversiones", perm: "crear", args: z.tuple([bounded]) },

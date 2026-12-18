@@ -480,21 +480,24 @@ test("34 · pagos fijos: tasa cero y pago mayor que el capital no dejan residuos
   for (const id of [zero, big]) assert.equal(h.get().credits.find((c) => c.id === id)?.scheduleReview?.status, "Pendiente de validar");
 });
 
-test("35 · inversión: movimiento o cambio fuera del inicio de mes queda «Pendiente de validar»; en fecha de mes no", () => {
+test("35 · inversión: capital o tasa a mitad de mes se prorratea (ya no queda «Pendiente de validar»); plazo/frecuencia sí", () => {
   const inv = investment({ term: 12 });
   const h = harness(state([inv], [opening(inv)]));
   assert.ok(h.a.registerInvestmentMovement({ investmentId: inv.id, type: "Aportación", paidAt: "2025-03-01", amountCents: PESOS(1_000), method: "transferencia", accountId: "ac1", notes: "" }).ok);
   assert.equal(h.get().investments[0].scheduleReview, undefined, "en la fecha del mes no se marca");
   assert.ok(h.a.registerInvestmentMovement({ investmentId: inv.id, type: "Aportación", paidAt: "2025-03-15", amountCents: PESOS(1_000), method: "transferencia", accountId: "ac1", notes: "" }).ok);
-  const rv = h.get().investments[0].scheduleReview;
-  assert.equal(rv?.status, "Pendiente de validar");
-  assert.ok(rv?.rules.some((r) => /ActRendMen2A/.test(r)));
-  // Un cambio de tasa fuera de fecha no duplica la regla y conserva el historial de condiciones.
+  assert.equal(h.get().investments[0].scheduleReview, undefined, "capital a mitad de mes: prorrateo aprobado por el cliente");
+  // Cambio de tasa fuera de fecha: se prorratea por días y conserva el historial de condiciones.
   assert.ok(h.a.modifyInvestmentConditions({ investmentId: inv.id, effectiveDate: "2025-06-10", rate: { value: 1.8, period: "mensual" }, reason: "Prueba fuera de fecha" }).ok);
   const after = h.get().investments[0];
-  assert.equal(after.scheduleReview?.rules.filter((r) => /ActRendMen2A/.test(r)).length, 1);
+  assert.equal(after.scheduleReview, undefined);
   assert.equal(after.conditions?.length, 1);
   assert.equal(after.conditions?.[0].previous.rate?.value, 2);
+  const jun = investmentSchedule(after, h.get().investmentMovements, "2030-01-01").find((r) => r.from === "2025-06-01")!;
+  assert.deepEqual(jun.tramos?.map((t) => [t.days, t.ratePct]), [[9, 2], [21, 1.8]]);
+  // Plazo fuera de fecha: rige el mes siguiente y se marca para validar.
+  assert.ok(h.a.modifyInvestmentConditions({ investmentId: inv.id, effectiveDate: "2025-07-10", term: 14, reason: "Ampliación de plazo" }).ok);
+  assert.equal(h.get().investments[0].scheduleReview?.status, "Pendiente de validar");
 });
 
 test("36 · redondeo: medio centavo exacto, mitad hacia arriba (sistema) frente a bancario (Access) — diferencia documentada", async () => {

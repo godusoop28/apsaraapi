@@ -1,5 +1,5 @@
 import { addDays, addMonths, CUTOFF, diffDays } from "./format";
-import { monthlyInterestCents } from "./money";
+import { FIN_MONTH_DAYS, monthlyInterestCents, tramoInterestCents, tramosInterestCents } from "./money";
 import type {
   CashMovement,
   Collection,
@@ -254,8 +254,12 @@ export function capitalBalanceAround(c: Collection, credit: Credit, installments
  * - Se genera un rendimiento por mes, aunque el pago sea bimestral, semestral, anual o al vencimiento.
  * - Los rendimientos no generan rendimientos: el capital sólo cambia con aportaciones, retiros o reinversiones
  *   registradas expresamente (importe siempre positivo; la dirección la da el tipo de movimiento).
- * - Un movimiento con fecha igual al inicio de un mes rige para ese mes; uno a mitad de mes rige desde el mes siguiente
- *   (sin prorrateo: la regla de prorrateo de inversiones de Access, ActRendMen2A/2B, no está confirmada).
+ * - Un movimiento de capital con fecha igual al inicio de un mes rige para ese mes; uno a mitad de mes se PRORRATEA
+ *   por tramos (solicitado por el cliente, 12/2026; Access ActRendMen2A/2B): Σ capital del tramo × tasa × días / 30,
+ *   con los días naturales entre movimientos y el último tramo completando 30 días (misma convención que créditos).
+ *   Un cambio de TASA con fecha efectiva también abre un tramo dentro del mes.
+ * - La aportación inicial rige desde la fecha de apertura aunque su registro tenga otra fecha (p. ej. si la fecha de
+ *   inicio se corrigió después): el calendario completo existe desde que la inversión queda configurada.
  * - Cada mes se agrupa en su fecha exigible de pago según la frecuencia vigente al iniciar el mes.
  * - Inversiones migradas: se conservan los importes de Access (inv.schedule); sólo los meses no pagados posteriores a
  *   un movimiento o cambio de condiciones registrado en el sistema se recalculan (capital × tasa × meses de la partida).
@@ -289,6 +293,19 @@ export interface YieldRow {
   source: "access" | "sistema" | "recalculado";
   /** Plazo no divisible entre la frecuencia: el último pago se agrupa al vencimiento (pendiente de validar). */
   residual?: boolean;
+  /** Desglose del prorrateo cuando hubo modificaciones de capital o tasa dentro del periodo. */
+  tramos?: YieldTramo[];
+}
+
+export interface YieldTramo {
+  from: string;
+  to: string;
+  days: number;
+  capitalCents: number;
+  ratePct: number;
+  cents: number;
+  /** Movimiento o cambio que abre el tramo. */
+  move?: { date: string; type: string; folio: string; beforeCents: number; afterCents: number };
 }
 
 export interface InvestmentSummary {
@@ -348,6 +365,71 @@ export const capitalSign = (m: Pick<InvestmentMovement, "type">): number =>
   m.type === "Aportación" || m.type === "Reinversión" ? 1 : m.type === "Retiro de capital" || m.type === "Retiro total" ? -1 : 0;
 /** Movimiento creado por la migración de Access (no dispara recálculos de su calendario histórico). */
 export const isLegacyMove = (m: InvestmentMovement) => !!m.legacy || /-(ia|ip|ic)-\d+$/.test(m.id);
+
+/**
+ * Movimientos de capital con su fecha efectiva. La aportación inicial (la más antigua) rige desde la apertura si se
+ * registró con fecha posterior: corrige inversiones cuya fecha de inicio se modificó después de la aportación, que
+ * quedaban con capital base $0, una sola mensualidad en $0 «Liquidada» y sin próximo pago.
+ */
+function capitalMovesOf(inv: Pick<Investment, "id" | "startDate">, movs: InvestmentMovement[]): (InvestmentMovement & { eff: string })[] {
+  const live = liveMoves(inv.id, movs)
+    .filter((m) => capitalSign(m) !== 0)
+    .sort((a, b) => a.paidAt.localeCompare(b.paidAt) || a.id.localeCompare(b.id));
+  const opening = live.find((m) => m.type === "Aportación");
+  return live
+    .map((m) => ({ ...m, eff: m === opening && m.paidAt > inv.startDate ? inv.startDate : m.paidAt }))
+    .sort((a, b) => a.eff.localeCompare(b.eff) || a.id.localeCompare(b.id));
+}
+
+/**
+ * Rendimiento de un mes [from, to) con prorrateo por tramos si el capital o la tasa cambian dentro del mes.
+ * Sin cambios intermedios es exactamente capital × tasa (interés simple mensual).
+ */
+export function investmentPeriodYield(inv: Investment, movs: InvestmentMovement[], from: string, to: string): { capital: number; ratePct: number; cents: number; tramos?: YieldTramo[] } {
+  const cm = capitalMovesOf(inv, movs);
+  let saldo = cm.filter((m) => m.eff <= from).reduce((x, m) => x + capitalSign(m) * m.amountCents, 0);
+  const capital = saldo;
+  const rate0 = investmentTermsAt(inv, from).rate;
+  type Ev = { date: string; kind: "cap"; m: InvestmentMovement } | { date: string; kind: "rate"; folio: string };
+  const evs: Ev[] = [
+    ...cm.filter((m) => m.eff > from && m.eff < to).map((m) => ({ date: m.eff, kind: "cap" as const, m })),
+    ...(inv.conditions ?? []).filter((c) => c.next.rate && c.effectiveDate > from && c.effectiveDate < to).map((c) => ({ date: c.effectiveDate, kind: "rate" as const, folio: c.addendumId ?? c.id })),
+  ].sort((a, b) => a.date.localeCompare(b.date));
+  if (!evs.length) return { capital, ratePct: rate0.value, cents: monthlyInterestCents(Math.max(0, saldo), rate0) };
+  const tramos: YieldTramo[] = [];
+  let cur = from;
+  let used = 0;
+  let rate = rate0;
+  let move: YieldTramo["move"];
+  // Un solo redondeo por tasa: se agrupan los tramos con la misma tasa (Σ capital × días) y se suman.
+  const byRate = new Map<string, { rate: Investment["rate"]; t: { capitalCents: number; days: number }[] }>();
+  const push = (end: string, d: number) => {
+    if (d <= 0) return;
+    const t = { capitalCents: Math.max(0, saldo), days: d };
+    tramos.push({ from: cur, to: end, days: d, capitalCents: t.capitalCents, ratePct: rate.value, cents: tramoInterestCents(t, rate), move });
+    const k = `${rate.value}|${rate.period}`;
+    const g = byRate.get(k) ?? { rate, t: [] };
+    g.t.push(t);
+    byRate.set(k, g);
+  };
+  for (const e of evs) {
+    const d = Math.min(Math.max(0, diffDays(e.date, cur)), FIN_MONTH_DAYS - used);
+    push(e.date, d);
+    used += d;
+    if (e.kind === "cap") {
+      const before = saldo;
+      saldo += capitalSign(e.m) * e.m.amountCents;
+      move = { date: e.date, type: e.m.type, folio: e.m.folio, beforeCents: before, afterCents: saldo };
+    } else {
+      rate = investmentTermsAt(inv, e.date).rate;
+      move = { date: e.date, type: `Cambio de tasa a ${rate.value}%`, folio: e.folio, beforeCents: saldo, afterCents: saldo };
+    }
+    cur = e.date;
+  }
+  push(to, FIN_MONTH_DAYS - used);
+  const cents = [...byRate.values()].reduce((x, g) => x + tramosInterestCents(g.t, g.rate), 0);
+  return { capital, ratePct: rate0.value, cents, tramos };
+}
 
 /** Capital de la inversión con los movimientos cuya fecha efectiva es igual o anterior a `date`. */
 export function investmentCapitalAt(invId: string, movs: InvestmentMovement[], date: string): number {
@@ -428,8 +510,25 @@ export function investmentSchedule(inv: Investment, movs: InvestmentMovement[], 
   const blank = { paidCents: 0, reinvestedCents: 0, pending: 0, status: "Programado" as YieldStatus, due: false, overdue: false, movementIds: [] as string[] };
   // Movimientos de capital registrados en el sistema DESPUÉS de la apertura (la aportación inicial no cambia nada).
   const sysMoves = live.filter((m) => capitalSign(m) !== 0 && !isLegacyMove(m) && m.paidAt > inv.startDate);
-  const changedSince = (from: string) => sysMoves.some((m) => m.paidAt <= from) || (inv.conditions ?? []).some((c) => c.effectiveDate <= from && ("rate" in c.next || "term" in c.next));
+  // Un movimiento o cambio de tasa a mitad de mes afecta ese mes (prorrateo por tramos).
+  const changedSince = (to: string) => sysMoves.some((m) => m.paidAt < to) || (inv.conditions ?? []).some((c) => c.effectiveDate < to && ("rate" in c.next || "term" in c.next));
+  /** Rendimiento de una partida de `months` meses que inicia en `from` (tramos concatenados). */
+  const periodYield = (from: string, months: number) => {
+    let cents = 0;
+    let capital = 0;
+    const tramos: YieldTramo[] = [];
+    for (let i = 0; i < months; i++) {
+      const p = investmentPeriodYield(inv, movs, addMonths(from, i), addMonths(from, i + 1));
+      if (i === 0) capital = p.capital;
+      cents += p.cents;
+      if (p.tramos) tramos.push(...p.tramos);
+    }
+    return { capital, cents, tramos: tramos.length ? tramos : undefined };
+  };
+  const withdrawnBy = (date: string) => live.some((m) => capitalSign(m) < 0 && m.paidAt <= date);
 
+  // Partidas de Access con pagos aplicados: su importe no se recalcula (no se alteran pagos realizados).
+  const paidDocs = new Set(live.flatMap((m) => (m.type === "Rendimiento" || m.type === "Reinversión" ? (m.applications ?? []).map((a) => a.docId).filter(Boolean) : [])) as string[]);
   let nextK = 1;
   if (inv.schedule && inv.schedule.length) {
     const legacy = [...inv.schedule].sort((a, b) => a.date.localeCompare(b.date) || a.n - b.n);
@@ -437,11 +536,12 @@ export function investmentSchedule(inv: Investment, movs: InvestmentMovement[], 
       const months = /BIM/i.test(r.concept ?? "") ? 2 : 1;
       const from = addMonths(r.date, -months);
       const terms = investmentTermsAt(inv, from);
-      const recalc = changedSince(from);
-      const capital = recalc ? Math.max(0, investmentCapitalAt(inv.id, movs, from)) : r.capital;
-      const amount = recalc ? monthlyInterestCents(capital, terms.rate, months) : r.amount;
-      const date = inv.frequency === "Por confirmar" ? "" : inv.frequency === "Al vencimiento" ? inv.dueDate : r.date;
-      rows.push({ ...blank, n: rows.length + 1, from, accrualDate: r.date, date, capital, ratePct: terms.rate.value, months, amount, concept: r.concept, docId: r.docId, source: recalc ? "recalculado" : "access", movementIds: [] });
+      const recalc = !r.frozen && !(r.docId && paidDocs.has(r.docId)) && changedSince(r.date);
+      const py = recalc ? periodYield(from, months) : undefined;
+      const capital = py ? Math.max(0, py.capital) : r.capital;
+      const amount = py ? py.cents : r.amount;
+      const date = r.payDate ?? (inv.frequency === "Por confirmar" ? "" : inv.frequency === "Al vencimiento" ? inv.dueDate : r.date);
+      rows.push({ ...blank, n: rows.length + 1, from, accrualDate: r.date, date, capital, ratePct: terms.rate.value, months, amount, concept: r.concept, docId: r.docId, source: recalc ? "recalculado" : "access", tramos: py?.tramos, movementIds: [] });
     }
     // Plazo extendido en el sistema: los meses posteriores a la última partida de Access se generan con el motor.
     const lastAccrual = rows[rows.length - 1].accrualDate;
@@ -451,11 +551,12 @@ export function investmentSchedule(inv: Investment, movs: InvestmentMovement[], 
   for (let k = nextK; k <= T; k++) {
     const from = investmentMonth(inv, k - 1);
     const to = investmentMonth(inv, k);
-    const capital = investmentCapitalAt(inv.id, movs, from);
-    if (k > 1 && capital <= 0) break;
     const terms = investmentTermsAt(inv, from);
+    const py = investmentPeriodYield(inv, movs, from, to);
+    // Sólo se corta el calendario si un retiro dejó la inversión sin capital (no por un capital base mal registrado).
+    if (k > 1 && py.capital <= 0 && !py.tramos && withdrawnBy(from)) break;
     const pay = payDateOf(inv, k, T, terms);
-    rows.push({ ...blank, n: rows.length + 1, from, accrualDate: to, date: pay.date, capital: Math.max(0, capital), ratePct: terms.rate.value, months: 1, amount: monthlyInterestCents(Math.max(0, capital), terms.rate), source: "sistema", residual: pay.residual || undefined, movementIds: [] });
+    rows.push({ ...blank, n: rows.length + 1, from, accrualDate: to, date: pay.date, capital: Math.max(0, py.capital), ratePct: terms.rate.value, months: 1, amount: py.cents, source: "sistema", residual: pay.residual || undefined, tramos: py.tramos, movementIds: [] });
   }
 
   // Aplicación de pagos y reinversiones (orden cronológico estable).
@@ -493,10 +594,52 @@ export function investmentSchedule(inv: Investment, movs: InvestmentMovement[], 
     r.due = r.pending > 0 && generated && !!r.date && r.date <= asOf;
     r.overdue = r.due && r.date < asOf;
     const settled = r.paidCents + r.reinvestedCents;
-    r.status = r.pending === 0 ? "Liquidado" : settled > 0 ? "Parcial" : !generated ? "Programado" : r.overdue ? "Vencido" : r.due ? "Exigible" : "Generado";
-    if (r.pending === 0) r.paid = lastMove.get(r.n);
+    // Una partida en $0 sin pagos no está «Liquidada»: no se pagó nada.
+    const zero = r.amount === 0 && settled === 0;
+    r.status = r.pending === 0 && !zero ? "Liquidado" : settled > 0 ? "Parcial" : !generated ? "Programado" : r.overdue ? "Vencido" : r.due ? "Exigible" : "Generado";
+    if (r.pending === 0 && !zero) r.paid = lastMove.get(r.n);
   }
   return rows;
+}
+
+/**
+ * Corrección de captura de condiciones (capital, tasa, plazo, fechas, frecuencia): NO es un movimiento de dinero.
+ * - Las partidas ya pagadas o reinvertidas (y las anteriores a ellas) se conservan con su importe («congeladas»).
+ * - Las demás se recalculan con las condiciones corregidas desde el inicio.
+ * - Un calendario histórico de Access sin pagos se reemplaza por el recalculado; el original queda en supersededSchedules.
+ * - El capital corregido ajusta el importe de la aportación inicial (corrección de captura, no incremento ni retiro).
+ * Función pura: la usan la vista previa y la acción, así lo que se confirma es lo que se guarda.
+ */
+export function correctInvestmentCapture(
+  inv: Investment,
+  movs: InvestmentMovement[],
+  patch: Partial<Pick<Investment, "principalCents" | "rate" | "term" | "startDate" | "firstPaymentDate" | "frequency" | "frequencyMonths">>,
+  meta: { at: string; reason: string },
+): { inv: Investment; movs: InvestmentMovement[]; frozen: number; openingId?: string } {
+  const rows = investmentSchedule(inv, movs);
+  let last = -1;
+  rows.forEach((r, i) => {
+    if (r.paidCents + r.reinvestedCents > 0) last = i;
+  });
+  const next: Investment = { ...inv, ...patch };
+  next.dueDate = addMonths(next.startDate, next.term);
+  if (last >= 0 || inv.schedule?.length) {
+    const keep = rows.slice(0, last + 1).map((r) => ({ n: r.n, date: r.accrualDate, payDate: r.date || undefined, capital: r.capital, amount: r.amount, concept: r.concept ?? (r.months > 1 ? `REND BIM ${r.n}` : undefined), docId: r.docId, frozen: true }));
+    next.schedule = keep.length ? keep : undefined;
+    if (inv.schedule?.length) next.supersededSchedules = [...(inv.supersededSchedules ?? []), { at: meta.at, reason: meta.reason, rows: inv.schedule }];
+  }
+  let openingId: string | undefined;
+  let outMovs = movs;
+  if (patch.principalCents !== undefined && patch.principalCents !== inv.principalCents) {
+    const opening = liveMoves(inv.id, movs)
+      .filter((m) => m.type === "Aportación")
+      .sort((a, b) => a.paidAt.localeCompare(b.paidAt) || a.id.localeCompare(b.id))[0];
+    if (opening) {
+      openingId = opening.id;
+      outMovs = movs.map((m) => (m.id === opening.id ? { ...m, amountCents: patch.principalCents!, notes: `${m.notes ?? ""} · Importe corregido (captura): ${inv.principalCents / 100} → ${patch.principalCents! / 100}`.trim() } : m));
+    }
+  }
+  return { inv: next, movs: outMovs, frozen: last + 1, openingId };
 }
 
 /** Pagos agrupados por fecha exigible (un pago bimestral, semestral o al vencimiento agrupa varios meses). */
@@ -538,7 +681,8 @@ export function summarizeInvestment(inv: Investment, movs: InvestmentMovement[])
   const status = capital <= 0 || inv.legacyStatus === "PAGADO" ? "Liquidada" : inv.dueDate < CUTOFF ? "Vencida" : "Vigente";
   const rows = investmentSchedule(inv, movs);
   const live = status !== "Liquidada";
-  const next = live ? yieldPayments(rows).find((p) => p.pending > 0 && p.date > CUTOFF) : undefined;
+  // Próximo pago: la siguiente fecha exigible (hoy o futura) con saldo; las vencidas se ven en «pendientes».
+  const next = live ? yieldPayments(rows).find((p) => p.pending > 0 && p.date >= CUTOFF) : undefined;
   return {
     investment: inv,
     movements: mine,
@@ -582,7 +726,7 @@ export function investmentHistory(inv: Investment, movs: InvestmentMovement[], a
     const sign = capitalSign(m);
     const kind: InvestmentHistoryRow["kind"] = m.type === "Aportación" ? "Aportación" : m.type === "Reinversión" ? "Reinversión" : sign < 0 ? "Retiro" : m.type === "Rendimiento" ? "Pago de rendimientos" : "Otro";
     const ylds = m.type === "Rendimiento" ? -(m.grossCents ?? m.amountCents) : m.type === "Reinversión" ? -m.amountCents : 0;
-    ev.push({ date: m.paidAt, kind, concept: `${m.type}${m.notes ? ` · ${m.notes}` : ""}${m.offPeriod ? " · fuera de la fecha mensual (rige el mes siguiente)" : ""}`, capitalDelta: voided ? 0 : sign * m.amountCents, yieldDelta: voided ? 0 : ylds, ref: m.folio, status: m.status, ord: 2 });
+    ev.push({ date: m.paidAt, kind, concept: `${m.type}${m.notes ? ` · ${m.notes}` : ""}${m.offPeriod ? " · a mitad de mes (prorrateo por días)" : ""}`, capitalDelta: voided ? 0 : sign * m.amountCents, yieldDelta: voided ? 0 : ylds, ref: m.folio, status: m.status, ord: 2 });
   }
   for (const c of inv.conditions ?? []) {
     const parts: string[] = [];

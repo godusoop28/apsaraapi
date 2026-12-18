@@ -118,10 +118,16 @@ export interface Debt {
   other: number;
   /** IVA trasladado pendiente sobre conceptos exigibles. */
   vat: number;
+  /** Parte del capital pendiente cuya partida ya es exigible (incluida en `capital`, no se suma dos veces). */
+  capitalOverdue: number;
+  /** Intereses exigibles cuya fecha de vencimiento ya pasó (incluidos en `interest`). */
+  interestOverdue: number;
+  /** Adeudo exigible a la fecha: capital exigible + intereses exigibles + moratorios + gastos + otros + IVA. */
+  overdueTotal: number;
   total: number;
 }
 
-const zeroDebt = (): Debt => ({ capital: 0, interest: 0, interestFuture: 0, late: 0, lateEstimated: 0, expenses: 0, other: 0, vat: 0, total: 0 });
+const zeroDebt = (): Debt => ({ capital: 0, interest: 0, interestFuture: 0, late: 0, lateEstimated: 0, expenses: 0, other: 0, vat: 0, capitalOverdue: 0, interestOverdue: 0, overdueTotal: 0, total: 0 });
 
 /** Días de gracia antes de considerar moratorio (consulta DetalleSaldosX: Vencimiento + 10, igual en APSARA y ASHIR). */
 export const LATE_GRACE_DAYS = 10;
@@ -217,9 +223,12 @@ export function creditDebt(summary: CreditSummary): Debt {
     if (isCancelledExpense(r)) continue;
     const bal = balanceOf(r);
     const exigible = r.dueDate <= CUTOFF;
-    if (r.kind === "capital") d.capital += bal;
-    else if (r.kind === "interes") {
+    if (r.kind === "capital") {
+      d.capital += bal;
+      if (exigible) d.capitalOverdue += bal;
+    } else if (r.kind === "interes") {
       if (exigible) d.interest += bal;
+      if (r.dueDate < CUTOFF) d.interestOverdue += bal;
       else d.interestFuture += bal;
     } else if (isExpenseKind(r.kind)) d.expenses += bal;
     else if (exigible) d.other += bal;
@@ -227,6 +236,7 @@ export function creditDebt(summary: CreditSummary): Debt {
     if (r.kind !== "capital" && (exigible || isExpenseKind(r.kind))) d.vat += vatOf(r);
   }
   d.total = d.capital + d.interest + d.late + d.expenses + d.other + d.vat;
+  d.overdueTotal = d.capitalOverdue + d.interest + d.late + d.expenses + d.other + d.vat;
   return d;
 }
 

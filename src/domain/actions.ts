@@ -3,7 +3,7 @@ import { accessFixedPaymentTerm, monthlyInterestCents } from "./money";
 import { CONCEPT_ACCOUNTS, cashModeOf, COMPANIES } from "./config";
 import { accountMovements, isExpenseKind, lateFeeDue } from "./finance";
 import { bankFingerprint } from "./recon";
-import { buildSchedule, pendingCreditRules, pendingInvestmentRules, recalcCreditInterest } from "./schedule";
+import { buildSchedule, pendingCreditRules, pendingInvestmentRules, planCreditTermsChange, recalcCreditInterest, type CreditTermsPatch } from "./schedule";
 import {
   balanceOf,
   capitalSign,
@@ -13,6 +13,7 @@ import {
   investmentCapitalAt,
   investmentCapitalMinFrom,
   investmentSchedule,
+  correctInvestmentCapture,
   isInvestmentBoundary,
   isVoid,
   type YieldRow,
@@ -98,7 +99,7 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
       return { ...i, scheduleReview: { status: "Pendiente de validar" as const, rules, generatedBy: prev?.generatedBy ?? actor(), generatedAt: prev?.generatedAt ?? nowStamp(), notes: prev?.notes } };
     }),
   });
-  const OFF_PERIOD_RULE = "Movimiento o cambio con fecha fuera del inicio de un mes de la inversión: el sistema lo aplica desde el mes siguiente sin prorrateo. Access tenía un prorrateo por días (ActRendMen2A/2B); el tratamiento de ese mes requiere confirmación de la empresa.";
+  const OFF_PERIOD_RULE = "Cambio de plazo o frecuencia con fecha fuera del inicio de un mes de la inversión: rige desde el mes siguiente. (Los cambios de capital y de tasa a mitad de mes se prorratean por tramos de días, base 30.)";
   const bump = (s: DemoState, cid: CompanyId, k: keyof DemoState["seq"]["apsara"]) => {
     const n = (s.seq[cid][k] ?? 0) + 1;
     return { n, seq: { ...s.seq, [cid]: { ...s.seq[cid], [k]: n } } as DemoState["seq"] };
@@ -812,9 +813,8 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         if (v.method === "efectivo" && im === "caja") {
           s = addCash(s, { companyId: cid, date: v.paidAt, time: "17:30", direction: v.type === "Aportación" ? "entrada" : "salida", origin: v.type === "Aportación" ? "Inversión" : v.type === "Rendimiento" ? "Rendimiento" : "Retiro", concept: `${v.type} ${inv.key}`, party: investor.name, reference: mv.folio, sourceType: "investmentMovement", sourceId: id, amountCents: v.amountCents, operator: actor() });
         }
-        if (offPeriod && sign !== 0) s = markInvestmentPending(s, inv.id, OFF_PERIOD_RULE);
         result = { ok: true, id };
-        const capTxt = sign !== 0 ? ` · capital ${fmt(capitalBefore)} → ${fmt(capitalBefore + sign * v.amountCents)}${offPeriod ? " (rige desde el mes siguiente)" : ""}` : "";
+        const capTxt = sign !== 0 ? ` · capital ${fmt(capitalBefore)} → ${fmt(capitalBefore + sign * v.amountCents)}${offPeriod ? " (prorrateo por días en el mes)" : ""}` : "";
         const appTxt = applications?.length ? ` · meses ${applications.map((a) => a.n).join(", ")}` : "";
         return audit(s, { companyId: cid, module: "Inversiones", action: `${v.type}`, folio: inv.key, detail: `${mv.folio} · ${fmt(v.amountCents)}${capTxt}${appTxt}`, result: "Éxito" });
       });
@@ -881,9 +881,8 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           offPeriod,
         };
         result = { ok: true, id };
-        let ns: DemoState = { ...s, seq, investmentMovements: [...s.investmentMovements, mv] };
-        if (offPeriod) ns = markInvestmentPending(ns, inv.id, OFF_PERIOD_RULE);
-        return audit(ns, { companyId: cid, module: "Inversiones", action: "Reinversión de rendimientos", folio: inv.key, detail: `${mv.folio} · ${fmt(total)} · meses ${v.applications.map((a) => a.n).join(", ")} · capital ${fmt(before)} → ${fmt(before + total)}${offPeriod ? " (rige desde el mes siguiente)" : ""} · sin movimiento de dinero`, result: "Éxito" });
+        const ns: DemoState = { ...s, seq, investmentMovements: [...s.investmentMovements, mv] };
+        return audit(ns, { companyId: cid, module: "Inversiones", action: "Reinversión de rendimientos", folio: inv.key, detail: `${mv.folio} · ${fmt(total)} · meses ${v.applications.map((a) => a.n).join(", ")} · capital ${fmt(before)} → ${fmt(before + total)}${offPeriod ? " (prorrateo por días en el mes)" : ""} · sin movimiento de dinero`, result: "Éxito" });
       });
       return result;
     },
@@ -969,9 +968,9 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         };
         result = { ok: true, id: cond.id };
         let ns: DemoState = { ...s, investments: s.investments.map((x) => (x.id === inv.id ? updated : x)) };
-        if (cond.offPeriod) ns = markInvestmentPending(ns, inv.id, OFF_PERIOD_RULE);
+        if (cond.offPeriod && (next.term != null || next.frequency)) ns = markInvestmentPending(ns, inv.id, OFF_PERIOD_RULE);
         const parts = [next.rate && `tasa ${previous.rate!.value}% → ${next.rate.value}%`, next.term != null && `plazo ${previous.term} → ${next.term} meses`, next.frequency && `frecuencia ${previous.frequency} → ${next.frequency}${step && next.frequency === "Personalizada" ? ` (${step} meses)` : ""}`].filter(Boolean).join("; ");
-        return audit(ns, { companyId: cid, module: "Inversiones", action: "Cambio de condiciones", folio: inv.key, detail: `${parts} · desde ${v.effectiveDate}${cond.offPeriod ? " (fuera de la fecha mensual: se aplica desde el mes siguiente, pendiente de confirmar)" : ""} · ${cond.reason}`, result: "Éxito" });
+        return audit(ns, { companyId: cid, module: "Inversiones", action: "Cambio de condiciones", folio: inv.key, detail: `${parts} · desde ${v.effectiveDate}${cond.offPeriod ? (next.term != null || next.frequency ? " (fuera de la fecha mensual: plazo/frecuencia desde el mes siguiente)" : " (tasa prorrateada por días en el mes)") : ""} · ${cond.reason}`, result: "Éxito" });
       });
       return result;
     },
@@ -2008,18 +2007,12 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           result = { ok: false, reason: "Indica el motivo del cambio (mínimo 5 caracteres)." };
           return s;
         }
-        const movs = s.investmentMovements.filter((m) => m.investmentId === id && m.status === "Emitido");
-        if (movs.some((m) => m.type !== "Aportación")) {
-          result = { ok: false, reason: "La inversión ya tiene rendimientos o retiros registrados: sus condiciones no se modifican para no alterar pagos históricos." };
-          return rejected(s, "Inversiones", "Cambio de condiciones con pagos registrados");
-        }
-        if (inv.schedule?.some((r) => r.docId)) {
-          result = { ok: false, reason: "La inversión conserva el calendario histórico de Express; sus condiciones no se modifican aquí." };
-          return rejected(s, "Inversiones", "Cambio de condiciones con calendario histórico");
-        }
-        if (patch.principalCents !== undefined && patch.principalCents !== inv.principalCents && movs.some((m) => m.type === "Aportación")) {
-          result = { ok: false, reason: "El capital ya se recibió (aportación registrada): no se cambia desde aquí para no duplicar ni descuadrar el dinero." };
-          return rejected(s, "Inversiones", "Cambio de capital con aportación registrada");
+        // Corrección de captura: se permite aunque haya pagos o calendario de Access (las partidas pagadas se conservan).
+        // Si la aportación inicial movió efectivo en caja, su importe no se corrige aquí (descuadraría el corte).
+        const opening = s.investmentMovements.filter((m) => m.investmentId === id && m.status === "Emitido" && m.type === "Aportación").sort((a, b) => a.paidAt.localeCompare(b.paidAt) || a.id.localeCompare(b.id))[0];
+        if (patch.principalCents !== undefined && patch.principalCents !== inv.principalCents && opening && s.cashMovements.some((c) => c.sourceId === opening.id)) {
+          result = { ok: false, reason: "La aportación inicial se recibió en efectivo por caja: corrige primero el movimiento de caja o registra un incremento o retiro con fecha efectiva." };
+          return rejected(s, "Inversiones", "Corrección de capital con caja registrada");
         }
         if (patch.frequency === "Por confirmar") {
           result = { ok: false, reason: "Elige una frecuencia de pago." };
@@ -2044,10 +2037,11 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           return s;
         }
         const detail = changed.map((k) => `${k}: ${JSON.stringify((inv as unknown as Record<string, unknown>)[k] ?? null)} → ${JSON.stringify(clean[k])}`).join("; ");
-        const upd: Investment = { ...next, dueDate: addMonths(next.startDate, next.term), updatedAt: nowStamp(), scheduleReview: { status: "Pendiente de validar", rules: pendingInvestmentRules(next.frequency), generatedBy: actor(), generatedAt: nowStamp(), notes: `Condiciones modificadas: ${reason.trim()}` } };
-        const ns = { ...s, investments: s.investments.map((x) => (x.id === id ? upd : x)) };
+        const fix = correctInvestmentCapture(inv, s.investmentMovements, clean as Parameters<typeof correctInvestmentCapture>[2], { at: nowStamp(), reason: reason.trim() });
+        const upd: Investment = { ...fix.inv, updatedAt: nowStamp(), scheduleReview: { status: "Pendiente de validar", rules: pendingInvestmentRules(next.frequency), generatedBy: actor(), generatedAt: nowStamp(), notes: `Corrección de captura: ${reason.trim()}` } };
+        const ns = { ...s, investments: s.investments.map((x) => (x.id === id ? upd : x)), investmentMovements: fix.movs };
         result = { ok: true, id };
-        return audit(ns, { companyId: inv.companyId, module: "Inversiones", action: "Condiciones de inversión modificadas", folio: inv.key, detail: `${reason.trim()} · ${detail}`.slice(0, 480), result: "Éxito" });
+        return audit(ns, { companyId: inv.companyId, module: "Inversiones", action: "Corrección de captura de condiciones", folio: inv.key, detail: `${reason.trim()} · ${detail}${fix.frozen ? ` · ${fix.frozen} partida(s) con pagos conservadas` : ""}${fix.openingId ? " · aportación inicial ajustada" : ""}`.slice(0, 480), result: "Éxito" });
       });
       return result;
     },
@@ -2121,6 +2115,60 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         const ns = { ...s, credits: s.credits.map((x) => (x.id === id ? { ...x, ...clean } : x)) };
         result = { ok: true, id };
         return audit(ns, { companyId: cr.companyId, module: "Créditos", action: "Crédito modificado (datos administrativos)", folio: clean.key ?? cr.key, detail: changed.join("; ").slice(0, 480), result: "Éxito" });
+      });
+      return result;
+    },
+
+    /**
+     * Condiciones financieras de un crédito (nuevo o migrado). «captura» corrige un error de registro (no es abono,
+     * incremento ni desembolso); «modificacion» cambia la tasa desde una fecha efectiva con prorrateo. Ver
+     * planCreditTermsChange: los pagos realizados y el calendario histórico de Access se conservan.
+     */
+    updateCreditTerms(id: string, patch: CreditTermsPatch, reason: string, opts: { kind: "captura" | "modificacion"; effectiveDate?: string }): WriteResult {
+      let result: WriteResult = { ok: false, reason: "" };
+      set((s0) => {
+        const s = s0;
+        const cr = s.credits.find((x) => x.id === id);
+        if (!cr) {
+          result = { ok: false, reason: "Crédito inexistente" };
+          return s;
+        }
+        const g = guard(cr.companyId);
+        if (g) {
+          result = { ok: false, reason: g };
+          return rejected(s, "Créditos", g);
+        }
+        if (cr.closedStatus) {
+          result = { ok: false, reason: `El crédito está ${cr.closedStatus.toLowerCase()}: sus condiciones no se modifican.` };
+          return s;
+        }
+        if ((reason ?? "").trim().length < 5) {
+          result = { ok: false, reason: "Indica el motivo del cambio (mínimo 5 caracteres)." };
+          return s;
+        }
+        const profile = s.companies.find((c) => c.id === cr.companyId);
+        const at = nowStamp();
+        const plan = planCreditTermsChange(cr, s.installments, s.collections, patch, { kind: opts.kind, effectiveDate: opts.effectiveDate, vatPct: profile?.taxFieldsEnabled ? profile.demoVatPct : null, at, reason: reason.trim() });
+        if (plan.error) {
+          result = { ok: false, reason: plan.error };
+          return rejected(s, "Créditos", plan.error);
+        }
+        const keys = ["principalCents", "rate", "lateRate", "term", "startDate", "firstDueDate", "mode", "capitalAtMaturity", "fixedPaymentCents", "dueDate"] as const;
+        const changed = keys.filter((k) => JSON.stringify(plan.credit[k]) !== JSON.stringify(cr[k]));
+        if (!changed.length) {
+          result = { ok: false, reason: "No hay cambios que guardar." };
+          return s;
+        }
+        const detail = changed.map((k) => `${k}: ${JSON.stringify(cr[k] ?? null)} → ${JSON.stringify(plan.credit[k] ?? null)}`).join("; ");
+        const upd: Credit = {
+          ...plan.credit,
+          scheduleReview: plan.regenerated ? { status: "Pendiente de validar", rules: pendingCreditRules(plan.credit.mode, plan.credit.startDate, plan.credit.firstDueDate, !!profile?.taxFieldsEnabled), generatedBy: actor(), generatedAt: at, notes: `Corrección de captura: ${reason.trim()}` } : plan.credit.scheduleReview,
+        };
+        const ns = { ...s, credits: s.credits.map((x) => (x.id === id ? upd : x)), installments: plan.installments };
+        result = { ok: true, id };
+        const what = opts.kind === "captura" ? "Corrección de captura de condiciones" : "Modificación financiera de condiciones";
+        const tail = `${opts.effectiveDate && opts.kind === "modificacion" ? ` · efectiva ${opts.effectiveDate}` : ""}${plan.regenerated ? " · calendario regenerado" : ""}${plan.headerOnly.length ? ` · calendario histórico conservado (${plan.headerOnly.join(", ")} sólo en encabezado)` : ""} · ${plan.changes.length} partida(s) ajustada(s)`;
+        return audit(ns, { companyId: cr.companyId, module: "Créditos", action: what, folio: cr.key, detail: `${reason.trim()} · ${detail}${tail}`.slice(0, 480), result: "Éxito" });
       });
       return result;
     },

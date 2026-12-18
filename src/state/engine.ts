@@ -203,6 +203,7 @@ const ENTITY_ID_ARG: Record<string, keyof DemoState> = {
   updateInvestment: "investments",
   updateInvestmentTerms: "investments",
   updateCredit: "credits",
+  updateCreditTerms: "credits",
 };
 
 /** Operaciones que no dependen de la empresa activa (configuración general). */

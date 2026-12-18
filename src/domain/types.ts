@@ -539,6 +539,10 @@ export interface InvestmentScheduleRow {
   amount: number;
   concept?: string;
   docId?: string;
+  /** Partida conservada al corregir condiciones (ya tenía pagos): su importe no se recalcula. */
+  frozen?: boolean;
+  /** Fecha exigible de pago de una partida conservada (si difiere de la de generación). */
+  payDate?: string;
 }
 
 export interface Investment extends Owned {
@@ -563,6 +567,8 @@ export interface Investment extends Owned {
   withholdingApplies?: boolean;
   legacyStatus?: string;
   schedule?: InvestmentScheduleRow[];
+  /** Calendarios reemplazados por una corrección de captura (trazabilidad: no se pierde el historial de Access). */
+  supersededSchedules?: { at: string; reason: string; rows: InvestmentScheduleRow[] }[];
   demo?: boolean;
   /** Inversión anterior del mismo inversionista de la que proviene (reinversión registrada como nueva operación, como en Express). */
   relatedInvestmentId?: string;
@@ -608,7 +614,7 @@ export interface InvestmentMovement extends Owned {
   capitalAfterCents?: number;
   /** Identificador de la solicitud: evita registrar dos veces la misma operación (doble clic o reintento). */
   requestId?: string;
-  /** La fecha no coincide con el inicio de un mes de la inversión: el cambio de capital rige desde el mes siguiente. */
+  /** La fecha no coincide con el inicio de un mes de la inversión: el cambio de capital se prorratea por días en ese mes. */
   offPeriod?: boolean;
   /** Procedencia en Access (importe con su signo original y concepto), para movimientos migrados. */
   legacy?: { table: string; idPago?: string; concept?: string; pagoSaldoCents?: number; evidence?: string; review?: boolean };
