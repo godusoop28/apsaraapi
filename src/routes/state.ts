@@ -20,6 +20,12 @@ state.get("/state", async (req, res, next) => {
   }
 });
 
+/** Versión del estado (consulta ligera): el front la revisa cada pocos segundos y recarga sólo si cambió. */
+state.get("/state/version", (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.json({ version: stateVersion });
+});
+
 const actionBody = z.object({ company: z.enum(["apsara", "ashir", "consolidado"]), args: z.array(z.unknown()).max(6) });
 
 state.post("/actions/:name", async (req, res, next) => {

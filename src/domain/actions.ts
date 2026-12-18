@@ -1938,7 +1938,7 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
     },
 
     /** Datos administrativos de una inversión (no cambia importes ni calendario). */
-    updateInvestment(id: string, patch: Partial<Pick<Investment, "key" | "notes" | "notesOps" | "advisor" | "promoterId" | "channel" | "relatedInvestmentId">>): WriteResult {
+    updateInvestment(id: string, patch: Partial<Pick<Investment, "key" | "notes" | "notesOps" | "advisor" | "promoterId" | "channel" | "relatedInvestmentId" | "vatApplies" | "withholdingApplies">>): WriteResult {
       let result: WriteResult = { ok: false, reason: "" };
       set((s0) => {
         const s = s0;
@@ -1952,7 +1952,7 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           result = { ok: false, reason: g };
           return rejected(s, "Inversiones", g);
         }
-        const allowed = ["key", "notes", "notesOps", "advisor", "promoterId", "channel", "relatedInvestmentId"] as const;
+        const allowed = ["key", "notes", "notesOps", "advisor", "promoterId", "channel", "relatedInvestmentId", "vatApplies", "withholdingApplies"] as const;
         const clean: Record<string, unknown> = {};
         for (const k of allowed) if (k in patch && patch[k] !== undefined) clean[k] = typeof patch[k] === "string" ? (patch[k] as string).trim() : patch[k];
         if (clean.key !== undefined) {
@@ -2008,11 +2008,14 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           return s;
         }
         // Corrección de captura: se permite aunque haya pagos o calendario de Access (las partidas pagadas se conservan).
-        // Si la aportación inicial movió efectivo en caja, su importe no se corrige aquí (descuadraría el corte).
+        // Aportación inicial recibida por caja: se corrige junto con su movimiento de caja mientras el día no tenga
+        // corte cerrado; con corte cerrado se usa el procedimiento financiero (incremento o retiro con fecha efectiva).
         const opening = s.investmentMovements.filter((m) => m.investmentId === id && m.status === "Emitido" && m.type === "Aportación").sort((a, b) => a.paidAt.localeCompare(b.paidAt) || a.id.localeCompare(b.id))[0];
-        if (patch.principalCents !== undefined && patch.principalCents !== inv.principalCents && opening && s.cashMovements.some((c) => c.sourceId === opening.id)) {
-          result = { ok: false, reason: "La aportación inicial se recibió en efectivo por caja: corrige primero el movimiento de caja o registra un incremento o retiro con fecha efectiva." };
-          return rejected(s, "Inversiones", "Corrección de capital con caja registrada");
+        const cashMv = opening ? s.cashMovements.find((c) => c.sourceId === opening.id) : undefined;
+        const touchesCash = !!cashMv && ((patch.principalCents !== undefined && patch.principalCents !== inv.principalCents) || (!!patch.startDate && patch.startDate !== inv.startDate && opening!.paidAt === inv.startDate));
+        if (touchesCash && s.cashCuts.some((c) => c.companyId === inv.companyId && c.status === "Cerrado" && (c.date === cashMv!.date || c.date === patch.startDate))) {
+          result = { ok: false, reason: `La aportación inicial se recibió en caja y el corte del ${cashMv!.date} ya está cerrado: no se reescribe. Usa «Gestión de inversión» → incremento o retiro de capital con fecha efectiva para reflejar la diferencia real.` };
+          return rejected(s, "Inversiones", "Corrección de aportación con corte de caja cerrado");
         }
         if (patch.frequency === "Por confirmar") {
           result = { ok: false, reason: "Elige una frecuencia de pago." };
@@ -2039,7 +2042,14 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
         const detail = changed.map((k) => `${k}: ${JSON.stringify((inv as unknown as Record<string, unknown>)[k] ?? null)} → ${JSON.stringify(clean[k])}`).join("; ");
         const fix = correctInvestmentCapture(inv, s.investmentMovements, clean as Parameters<typeof correctInvestmentCapture>[2], { at: nowStamp(), reason: reason.trim() });
         const upd: Investment = { ...fix.inv, updatedAt: nowStamp(), scheduleReview: { status: "Pendiente de validar", rules: pendingInvestmentRules(next.frequency), generatedBy: actor(), generatedAt: nowStamp(), notes: `Corrección de captura: ${reason.trim()}` } };
-        const ns = { ...s, investments: s.investments.map((x) => (x.id === id ? upd : x)), investmentMovements: fix.movs };
+        const newOpening = fix.openingId ? fix.movs.find((m) => m.id === fix.openingId) : undefined;
+        const ns = {
+          ...s,
+          investments: s.investments.map((x) => (x.id === id ? upd : x)),
+          investmentMovements: fix.movs,
+          // El movimiento de caja de la aportación se concilia con la corrección (mismo importe y fecha).
+          cashMovements: touchesCash && newOpening ? s.cashMovements.map((c) => (c.id === cashMv!.id ? { ...c, amountCents: newOpening.amountCents, date: newOpening.paidAt } : c)) : s.cashMovements,
+        };
         result = { ok: true, id };
         return audit(ns, { companyId: inv.companyId, module: "Inversiones", action: "Corrección de captura de condiciones", folio: inv.key, detail: `${reason.trim()} · ${detail}${fix.frozen ? ` · ${fix.frozen} partida(s) con pagos conservadas` : ""}${fix.openingId ? " · aportación inicial ajustada" : ""}`.slice(0, 480), result: "Éxito" });
       });
@@ -2154,7 +2164,7 @@ export function makeActions(set: (fn: (s: DemoState) => DemoState) => void, getC
           return rejected(s, "Créditos", plan.error);
         }
         const keys = ["principalCents", "rate", "lateRate", "term", "startDate", "firstDueDate", "mode", "capitalAtMaturity", "fixedPaymentCents", "dueDate"] as const;
-        const changed = keys.filter((k) => JSON.stringify(plan.credit[k]) !== JSON.stringify(cr[k]));
+        const changed = keys.filter((k) => (k === "capitalAtMaturity" ? !!plan.credit[k] !== !!cr[k] : JSON.stringify(plan.credit[k] ?? null) !== JSON.stringify(cr[k] ?? null)));
         if (!changed.length) {
           result = { ok: false, reason: "No hay cambios que guardar." };
           return s;

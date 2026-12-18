@@ -258,8 +258,9 @@ export function capitalBalanceAround(c: Collection, credit: Credit, installments
  *   por tramos (solicitado por el cliente, 12/2026; Access ActRendMen2A/2B): Σ capital del tramo × tasa × días / 30,
  *   con los días naturales entre movimientos y el último tramo completando 30 días (misma convención que créditos).
  *   Un cambio de TASA con fecha efectiva también abre un tramo dentro del mes.
- * - La aportación inicial rige desde la fecha de apertura aunque su registro tenga otra fecha (p. ej. si la fecha de
- *   inicio se corrigió después): el calendario completo existe desde que la inversión queda configurada.
+ * - Cada movimiento rige desde su fecha efectiva real (una aportación recibida después de la apertura prorratea el
+ *   primer mes). El calendario se genera completo aunque el capital al inicio de un mes sea $0; sólo se corta si un
+ *   retiro dejó la inversión sin capital.
  * - Cada mes se agrupa en su fecha exigible de pago según la frecuencia vigente al iniciar el mes.
  * - Inversiones migradas: se conservan los importes de Access (inv.schedule); sólo los meses no pagados posteriores a
  *   un movimiento o cambio de condiciones registrado en el sistema se recalculan (capital × tasa × meses de la partida).
@@ -304,6 +305,8 @@ export interface YieldTramo {
   capitalCents: number;
   ratePct: number;
   cents: number;
+  /** Centavos de ajuste por redondeo asignados a este tramo para que el desglose sume el total. */
+  rounding?: number;
   /** Movimiento o cambio que abre el tramo. */
   move?: { date: string; type: string; folio: string; beforeCents: number; afterCents: number };
 }
@@ -366,18 +369,11 @@ export const capitalSign = (m: Pick<InvestmentMovement, "type">): number =>
 /** Movimiento creado por la migración de Access (no dispara recálculos de su calendario histórico). */
 export const isLegacyMove = (m: InvestmentMovement) => !!m.legacy || /-(ia|ip|ic)-\d+$/.test(m.id);
 
-/**
- * Movimientos de capital con su fecha efectiva. La aportación inicial (la más antigua) rige desde la apertura si se
- * registró con fecha posterior: corrige inversiones cuya fecha de inicio se modificó después de la aportación, que
- * quedaban con capital base $0, una sola mensualidad en $0 «Liquidada» y sin próximo pago.
- */
+/** Movimientos de capital con su fecha efectiva real (la de recepción o salida del dinero), en orden estable. */
 function capitalMovesOf(inv: Pick<Investment, "id" | "startDate">, movs: InvestmentMovement[]): (InvestmentMovement & { eff: string })[] {
-  const live = liveMoves(inv.id, movs)
+  return liveMoves(inv.id, movs)
     .filter((m) => capitalSign(m) !== 0)
-    .sort((a, b) => a.paidAt.localeCompare(b.paidAt) || a.id.localeCompare(b.id));
-  const opening = live.find((m) => m.type === "Aportación");
-  return live
-    .map((m) => ({ ...m, eff: m === opening && m.paidAt > inv.startDate ? inv.startDate : m.paidAt }))
+    .map((m) => ({ ...m, eff: m.paidAt }))
     .sort((a, b) => a.eff.localeCompare(b.eff) || a.id.localeCompare(b.id));
 }
 
@@ -428,6 +424,9 @@ export function investmentPeriodYield(inv: Investment, movs: InvestmentMovement[
   }
   push(to, FIN_MONTH_DAYS - used);
   const cents = [...byRate.values()].reduce((x, g) => x + tramosInterestCents(g.t, g.rate), 0);
+  // El total lleva un solo redondeo; el desglose se concilia asignando la diferencia de centavos al último tramo.
+  const diff = cents - tramos.reduce((x, t) => x + t.cents, 0);
+  if (diff && tramos.length) tramos[tramos.length - 1] = { ...tramos[tramos.length - 1], cents: tramos[tramos.length - 1].cents + diff, rounding: diff };
   return { capital, ratePct: rate0.value, cents, tramos };
 }
 
@@ -614,7 +613,7 @@ export function correctInvestmentCapture(
   inv: Investment,
   movs: InvestmentMovement[],
   patch: Partial<Pick<Investment, "principalCents" | "rate" | "term" | "startDate" | "firstPaymentDate" | "frequency" | "frequencyMonths">>,
-  meta: { at: string; reason: string },
+  meta: { at: string; reason: string; keepOpeningDate?: boolean },
 ): { inv: Investment; movs: InvestmentMovement[]; frozen: number; openingId?: string } {
   const rows = investmentSchedule(inv, movs);
   let last = -1;
@@ -630,13 +629,22 @@ export function correctInvestmentCapture(
   }
   let openingId: string | undefined;
   let outMovs = movs;
-  if (patch.principalCents !== undefined && patch.principalCents !== inv.principalCents) {
-    const opening = liveMoves(inv.id, movs)
-      .filter((m) => m.type === "Aportación")
-      .sort((a, b) => a.paidAt.localeCompare(b.paidAt) || a.id.localeCompare(b.id))[0];
-    if (opening) {
+  const opening = liveMoves(inv.id, movs)
+    .filter((m) => m.type === "Aportación")
+    .sort((a, b) => a.paidAt.localeCompare(b.paidAt) || a.id.localeCompare(b.id))[0];
+  if (opening) {
+    let o = opening;
+    if (patch.principalCents !== undefined && patch.principalCents !== inv.principalCents) {
+      o = { ...o, amountCents: patch.principalCents, notes: `${o.notes ?? ""} · Importe corregido (captura): ${inv.principalCents / 100} → ${patch.principalCents / 100}`.trim() };
+    }
+    // La aportación registrada con la fecha de apertura la acompaña si la apertura se corrige (era la misma fecha
+    // capturada). Si se recibió en otra fecha real, conserva su fecha y el primer mes se prorratea.
+    if (patch.startDate && patch.startDate !== inv.startDate && opening.paidAt === inv.startDate && !meta.keepOpeningDate) {
+      o = { ...o, paidAt: patch.startDate, notes: `${o.notes ?? ""} · Fecha corregida con la apertura: ${inv.startDate} → ${patch.startDate}`.trim() };
+    }
+    if (o !== opening) {
       openingId = opening.id;
-      outMovs = movs.map((m) => (m.id === opening.id ? { ...m, amountCents: patch.principalCents!, notes: `${m.notes ?? ""} · Importe corregido (captura): ${inv.principalCents / 100} → ${patch.principalCents! / 100}`.trim() } : m));
+      outMovs = movs.map((m) => (m.id === opening.id ? o : m));
     }
   }
   return { inv: next, movs: outMovs, frozen: last + 1, openingId };

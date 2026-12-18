@@ -260,83 +260,136 @@ export interface CreditTermsPlan {
 const sameRate = (a?: Rate, b?: Rate) => !!a && !!b && a.value === b.value && a.period === b.period;
 
 /**
- * Plan de edición (función pura; la vista previa y la acción usan exactamente el mismo resultado):
- *  - Captura en crédito del sistema SIN pagos: el calendario de capital e interés se regenera con las condiciones
- *    corregidas (mismas reglas que el alta). Conceptos adicionales (GPS, gastos…) se conservan.
- *  - Crédito migrado de Access o con pagos: se corrige el encabezado (p. ej. un Plazo de Access que no coincide con
- *    el calendario histórico) SIN sustituir el calendario. Si cambia la tasa, las partidas de interés SIN pagos se
- *    ajustan proporcionalmente (interés = capital × tasa); los periodos con pagos quedan intactos.
- *  - Modificación financiera: sólo la tasa (ordinaria/moratoria) con fecha efectiva. El periodo que contiene la fecha
- *    se prorratea: días antes con la tasa anterior y el resto (hasta 30) con la nueva. Los cambios de capital se
- *    registran con sus movimientos (abono o incremento), nunca como corrección.
+ * Plan de edición (función pura; la vista previa y la acción usan exactamente el mismo resultado).
+ *
+ * Corrección de captura (error de registro, desde el inicio) y modificación financiera (desde una fecha efectiva):
+ *  - Las partidas con pagos y todas las anteriores a la última pagada (o a la fecha efectiva) se CONSERVAN.
+ *  - Las partidas pendientes posteriores se reprograman automáticamente con las condiciones nuevas (mismas reglas
+ *    que el alta: AnexarCapital/1B/1C + AnexarIntMesN1/NC) sobre el capital que falta programar. La numeración sigue
+ *    después de los periodos conservados; conceptos adicionales (GPS, gastos…) no se tocan.
+ *  - Si sólo cambia la tasa, las partidas de interés sin pagos se ajustan proporcionalmente (conserva los importes de
+ *    Access que ya incluyen incrementos). Si sólo se corrige un Plazo de encabezado que ya coincide con el calendario,
+ *    se corrige el encabezado sin reprogramar.
+ *  - En una modificación con fecha efectiva a mitad de periodo, un cambio de tasa prorratea ese periodo por días.
+ *  - El capital vigente NO se cambia por modificación: se registra con un abono o incremento en cobranza.
  */
 export function planCreditTermsChange(
   credit: Credit,
   installments: Installment[],
   collections: Collection[],
   patch: CreditTermsPatch,
-  opts: { kind: "captura" | "modificacion"; effectiveDate?: string; vatPct?: number | null; at: string; reason: string },
+  opts: { kind: "captura" | "modificacion"; effectiveDate?: string; vatPct?: number | null; at: string; reason: string; recalc?: boolean },
 ): CreditTermsPlan {
   const mine = installments.filter((r) => r.creditId === credit.id);
   const paid = (r: Installment) => r.paidCents > 0 || (r.vatPaidCents ?? 0) > 0 || r.lateFeePaidCents > 0;
-  const hasPayments = mine.some(paid) || collections.some((c) => c.creditId === credit.id && c.status === "Emitido");
   const legacy = !credit.demo;
   const next: Credit = { ...credit, ...patch };
   if (next.mode !== "pago_fijo") delete next.fixedPaymentCents;
   const out: CreditTermsPlan = { credit: next, installments, changes: [], regenerated: false, headerOnly: [] };
   if (!(next.principalCents > 0) || !(next.term > 0) || !(next.rate.value >= 0)) return { ...out, error: "Capital y plazo deben ser mayores a cero." };
   if (opts.kind === "modificacion") {
-    const bad = (["principalCents", "term", "startDate", "firstDueDate", "mode", "capitalAtMaturity", "fixedPaymentCents"] as const).filter((k) => k in patch && JSON.stringify(patch[k]) !== JSON.stringify(credit[k]));
-    if (bad.length) return { ...out, error: "Una modificación con fecha efectiva sólo cambia tasas. El capital cambia con un abono o incremento registrado; plazo, fechas y modalidad se corrigen como captura." };
+    const bad = (["principalCents", "startDate", "firstDueDate"] as const).filter((k) => k in patch && JSON.stringify(patch[k] ?? null) !== JSON.stringify(credit[k] ?? null));
+    if (bad.length) return { ...out, error: "Una modificación con fecha efectiva no cambia el monto ni las fechas de origen. El capital vigente se modifica con un abono o incremento de capital en Cobranza; las fechas se corrigen como captura." };
     if (!opts.effectiveDate) return { ...out, error: "Indica la fecha efectiva." };
   }
-  const calcKeys = (["principalCents", "rate", "term", "startDate", "firstDueDate", "mode", "capitalAtMaturity", "fixedPaymentCents"] as const).filter((k) => JSON.stringify(next[k]) !== JSON.stringify(credit[k]));
+  const norm = (k: string, v: unknown) => (k === "capitalAtMaturity" ? !!v : v ?? null);
+  const calcKeys = (["principalCents", "rate", "term", "startDate", "firstDueDate", "mode", "capitalAtMaturity", "fixedPaymentCents"] as const).filter((k) => JSON.stringify(norm(k, next[k])) !== JSON.stringify(norm(k, credit[k])));
   if (!calcKeys.length) return out;
+  const structural = calcKeys.filter((k) => k !== "rate");
+  // Recálculo automático. Única excepción: corregir un Plazo de encabezado que ya coincide con el número real de
+  // periodos del calendario (inconsistencia heredada de Access, p. ej. Plazo 17 con 36 mensualidades): no hay nada
+  // que reprogramar y el calendario histórico se conserva.
+  const periods = new Set(mine.filter((r) => r.kind === "interes" && !r.expense).map((r) => r.dueDate)).size;
+  const headerFix = structural.length === 1 && structural[0] === "term" && next.term === periods;
+  const recalc = opts.recalc ?? !headerFix;
+  void legacy;
 
-  if (opts.kind === "captura" && !hasPayments && !legacy) {
+  if (recalc && structural.length) {
+    const E = opts.kind === "modificacion" ? opts.effectiveDate! : "0000-01-01";
+    const plan = (r: Installment) => (r.kind === "capital" || r.kind === "interes") && !r.expense;
+    const lastPaid = mine.filter((r) => plan(r) && paid(r)).reduce((x, r) => (r.dueDate > x ? r.dueDate : x), "");
+    // Corte: se conservan las partidas con vencimiento hasta la última pagada y las anteriores a la fecha efectiva.
+    const keep = (r: Installment) => r.dueDate <= lastPaid || r.dueDate < E || paid(r);
+    const kept = mine.filter((r) => plan(r) && keep(r));
+    const removable = mine.filter((r) => plan(r) && !keep(r));
+    const keptDues = [...new Set(kept.filter((r) => r.kind === "interes").map((r) => r.dueDate))].sort();
+    const k0 = keptDues.length;
+    const keptCapital = kept.filter((r) => r.kind === "capital").reduce((x, r) => x + r.originalCents, 0);
+    // Capital por programar: con monto corregido, monto − capital conservado; si no, el capital pendiente programado
+    // (conserva incrementos históricos de Access).
+    const B = "principalCents" in patch && patch.principalCents !== credit.principalCents ? next.principalCents - keptCapital : removable.filter((r) => r.kind === "capital").reduce((x, r) => x + r.originalCents, 0);
+    if (B <= 0) return { ...out, error: "No queda capital por programar después de los periodos conservados: el saldo se modifica con un abono o incremento de capital en Cobranza." };
+    const remaining = next.term - k0;
+    if (remaining <= 0 && !(next.mode === "pago_fijo" && next.fixedPaymentCents)) return { ...out, error: `El plazo debe ser mayor que los ${k0} periodos ya conservados (con pagos o anteriores a la fecha efectiva).` };
     if (next.mode === "pago_fijo" && next.fixedPaymentCents) {
-      if (next.fixedPaymentCents <= monthlyInterestCents(next.principalCents, next.rate)) return { ...out, error: "El pago fijo no cubre el interés del primer mes." };
-      const nPagos = accessFixedPaymentTerm(next.principalCents, next.rate, next.fixedPaymentCents);
+      if (next.fixedPaymentCents <= monthlyInterestCents(B, next.rate)) return { ...out, error: "El pago fijo no cubre el interés del primer mes." };
+      const nPagos = accessFixedPaymentTerm(B, next.rate, next.fixedPaymentCents);
       if (nPagos == null || nPagos > 600) return { ...out, error: "El pago fijo produce un plazo fuera de límites." };
     }
+    const lastDue = keptDues[k0 - 1];
+    const startDate = lastDue ?? next.startDate;
+    const firstDueDate = lastDue ? addMonths(lastDue, 1) : next.firstDueDate;
     const fresh = buildSchedule({
       creditId: credit.id,
       companyId: credit.companyId,
       mode: next.mode,
-      principalCents: next.principalCents,
-      term: next.term,
+      principalCents: B,
+      term: Math.max(1, remaining),
       rate: next.rate,
-      startDate: next.startDate,
-      firstDueDate: next.firstDueDate,
+      startDate,
+      firstDueDate,
       vatPct: opts.vatPct,
       capitalAtMaturity: next.capitalAtMaturity && next.mode !== "pago_fijo",
       fixedPaymentCents: next.mode === "pago_fijo" ? next.fixedPaymentCents : undefined,
-    }).filter((r) => r.kind === "capital" || r.kind === "interes");
-    const caps = fresh.filter((r) => r.kind === "capital").length;
-    if (next.mode === "pago_fijo" && next.fixedPaymentCents && caps) next.term = caps;
-    next.dueDate = addMonths(next.startDate, next.term);
-    const replaced = mine.filter((r) => (r.kind === "capital" || r.kind === "interes") && !r.expense);
-    const gone = new Set(replaced.map((r) => r.id));
-    const oldById = new Map(replaced.map((r) => [r.id, r]));
-    const newIds = new Set(fresh.map((r) => r.id));
+    })
+      .filter((r) => r.kind === "capital" || r.kind === "interes")
+      .map((r) => {
+        const n = r.n + k0;
+        const suffix = r.kind === "capital" ? "c" : "i";
+        return { ...r, n, id: `${credit.id}-${String(n).padStart(2, "0")}${suffix}`, docId: `${credit.id.toUpperCase()}-${String(n).padStart(3, "0")}${suffix.toUpperCase()}`, concept: r.concept.replace(/(\d+)\/(\d+)$/, (_m, a, t) => `${Number(a) + k0}/${Number(t) + k0}`) };
+      });
+    // Un id generado no debe pisar una partida conservada (p. ej. claves de otra numeración).
+    const keptIds = new Set(kept.map((r) => r.id));
+    for (const r of fresh) if (keptIds.has(r.id)) r.id = `${r.id}-r`;
+    const total = k0 + fresh.filter((r) => r.kind === "interes").length;
+    next.term = total;
+    next.dueDate = fresh.length ? fresh.reduce((x, r) => (r.dueDate > x ? r.dueDate : x), "") : next.dueDate;
+    const gone = new Set(removable.map((r) => r.id));
+    const oldBy = new Map(removable.map((r) => [`${r.kind}|${r.dueDate}`, r]));
+    const newKeys = new Set(fresh.map((r) => `${r.kind}|${r.dueDate}`));
     for (const r of fresh) {
-      const o = oldById.get(r.id);
-      if (!o || o.originalCents !== r.originalCents || o.dueDate !== r.dueDate) out.changes.push({ id: r.id, concept: r.concept, dueDate: r.dueDate, beforeCents: o ? o.originalCents : null, afterCents: r.originalCents });
+      const o = oldBy.get(`${r.kind}|${r.dueDate}`);
+      if (!o || o.originalCents !== r.originalCents) out.changes.push({ id: r.id, concept: r.concept, dueDate: r.dueDate, beforeCents: o ? o.originalCents : null, afterCents: r.originalCents });
     }
-    for (const o of replaced) if (!newIds.has(o.id)) out.changes.push({ id: o.id, concept: o.concept, dueDate: o.dueDate, beforeCents: o.originalCents, afterCents: null });
-    return { ...out, credit: next, regenerated: true, installments: [...installments.filter((r) => !gone.has(r.id)), ...fresh] };
+    for (const o of removable) if (!newKeys.has(`${o.kind}|${o.dueDate}`)) out.changes.push({ id: o.id, concept: o.concept, dueDate: o.dueDate, beforeCents: o.originalCents, afterCents: null });
+    out.changes.sort((x, y) => x.dueDate.localeCompare(y.dueDate));
+    let list = [...installments.filter((r) => !gone.has(r.id)), ...fresh];
+    // Cambio de tasa a mitad del periodo de la fecha efectiva: el primer periodo reprogramado se prorratea.
+    if (opts.kind === "modificacion" && !sameRate(credit.rate, next.rate)) list = scaleRate(list, credit, credit.rate, next.rate, opts, out, (r) => fresh.some((x) => x.id === r.id) && addMonths(r.dueDate, -1) < E);
+    return { ...out, credit: next, regenerated: true, installments: list };
   }
 
-  // Calendario histórico o con pagos: encabezado corregido; sólo la tasa ajusta partidas de interés sin pagos.
-  out.headerOnly = calcKeys.filter((k) => k !== "rate");
+  // Sin recalcular: encabezado corregido; sólo la tasa ajusta partidas de interés sin pagos.
+  out.headerOnly = structural;
   if (sameRate(credit.rate, next.rate)) return out;
-  const o = rateFraction(credit.rate);
-  const n = rateFraction(next.rate);
-  if (o.num === BigInt(0)) return { ...out, error: "La tasa anterior es 0: no se puede ajustar proporcionalmente; corrige el calendario por captura sin pagos." };
+  const E = opts.kind === "modificacion" ? opts.effectiveDate! : "0000-01-01";
+  const list = scaleRate(installments, credit, credit.rate, next.rate, opts, out, (r) => r.creditId === credit.id && r.kind === "interes" && !r.expense && !paid(r) && r.dueDate > E);
+  if (out.error) return out;
+  return { ...out, installments: list };
+}
+
+/** Ajuste proporcional de partidas de interés por cambio de tasa, prorrateando el periodo de la fecha efectiva. */
+function scaleRate(installments: Installment[], credit: Credit, oldRate: Rate, newRate: Rate, opts: { kind: string; effectiveDate?: string; at: string; reason: string }, out: CreditTermsPlan, pick: (r: Installment) => boolean): Installment[] {
+  const o = rateFraction(oldRate);
+  const n = rateFraction(newRate);
+  if (o.num === BigInt(0)) {
+    out.error = "La tasa anterior es 0: no se puede ajustar proporcionalmente; corrige también el plazo o la modalidad para reprogramar las partidas pendientes.";
+    return installments;
+  }
   const eff = opts.kind === "modificacion" ? opts.effectiveDate! : "0000-01-01";
   const D = BigInt(FIN_MONTH_DAYS);
-  const list = installments.map((r) => {
-    if (r.creditId !== credit.id || r.kind !== "interes" || r.expense || paid(r) || r.dueDate <= eff) return r;
+  return installments.map((r) => {
+    if (r.creditId !== credit.id || r.kind !== "interes" || !pick(r)) return r;
     const from = addMonths(r.dueDate, -1);
     const d = BigInt(eff <= from ? 0 : Math.min(FIN_MONTH_DAYS, Math.max(0, diffDays(eff, from))));
     // orig × [d/30 + (30−d)/30 × nueva/anterior], exacto con fracciones y un solo redondeo.
@@ -344,20 +397,21 @@ export function planCreditTermsChange(
     const cents = Number(divHalfUp(num, D * o.num * n.den));
     if (cents === r.originalCents) return r;
     const vatCents = r.vatCents && r.originalCents > 0 ? Math.round((cents * r.vatCents) / r.originalCents) : r.vatCents;
-    out.changes.push({ id: r.id, concept: r.concept, dueDate: r.dueDate, beforeCents: r.originalCents, afterCents: cents });
+    const prev = out.changes.find((c) => c.id === r.id);
+    if (prev) prev.afterCents = cents;
+    else out.changes.push({ id: r.id, concept: r.concept, dueDate: r.dueDate, beforeCents: r.originalCents, afterCents: cents });
     const interestCalc: InterestCalc = {
-      rule: d > BigInt(0) ? `Cambio de tasa ${credit.rate.value}% → ${next.rate.value}% con prorrateo (${d} de 30 días con la tasa anterior)` : `Tasa corregida ${credit.rate.value}% → ${next.rate.value}%`,
+      rule: d > BigInt(0) ? `Cambio de tasa ${oldRate.value}% → ${newRate.value}% con prorrateo (${d} de 30 días con la tasa anterior)` : `Tasa ${oldRate.value}% → ${newRate.value}%`,
       at: opts.at,
       eventFolio: opts.reason.slice(0, 60),
       previousCents: r.interestCalc?.previousCents ?? r.originalCents,
       periodFrom: from,
       periodTo: r.dueDate,
-      ratePct: next.rate.value,
+      ratePct: newRate.value,
       tramos: [],
     };
     return { ...r, originalCents: cents, vatCents, interestCalc };
   });
-  return { ...out, installments: list };
 }
 
 export const MODE_LABEL: Record<PlanMode, string> = {

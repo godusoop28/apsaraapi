@@ -135,7 +135,7 @@ export const ACTIONS: Record<string, ActionSpec> = {
     perm: "editar",
     args: z.tuple([
       id,
-      z.object({ key: optStr(30), notes: optStr(2000), notesOps: optStr(2000), advisor: optStr(200), promoterId: optStr(80), channel: method.optional(), relatedInvestmentId: optStr(80) }).strict(),
+      z.object({ key: optStr(30), notes: optStr(2000), notesOps: optStr(2000), advisor: optStr(200), promoterId: optStr(80), channel: method.optional(), relatedInvestmentId: optStr(80), vatApplies: z.boolean().optional(), withholdingApplies: z.boolean().optional() }).strict(),
     ]),
   },
   updateInvestmentTerms: {

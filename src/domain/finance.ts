@@ -118,16 +118,18 @@ export interface Debt {
   other: number;
   /** IVA trasladado pendiente sobre conceptos exigibles. */
   vat: number;
-  /** Parte del capital pendiente cuya partida ya es exigible (incluida en `capital`, no se suma dos veces). */
+  /** Capital de partidas exigibles (vencimiento hasta hoy) no pagado; incluido en `capital`, no se suma dos veces. */
+  capitalDue: number;
+  /** Capital VENCIDO según la regla de la empresa (DetalleSaldosX: APSARA hoy > venc. + 10 días; ASHIR hoy > venc.). */
   capitalOverdue: number;
-  /** Intereses exigibles cuya fecha de vencimiento ya pasó (incluidos en `interest`). */
+  /** Intereses VENCIDOS según la misma regla (subconjunto de `interest`). */
   interestOverdue: number;
-  /** Adeudo exigible a la fecha: capital exigible + intereses exigibles + moratorios + gastos + otros + IVA. */
+  /** Adeudo vencido: capital vencido + intereses vencidos + moratorios + IVA/otros de partidas vencidas + gastos vencidos. */
   overdueTotal: number;
   total: number;
 }
 
-const zeroDebt = (): Debt => ({ capital: 0, interest: 0, interestFuture: 0, late: 0, lateEstimated: 0, expenses: 0, other: 0, vat: 0, capitalOverdue: 0, interestOverdue: 0, overdueTotal: 0, total: 0 });
+const zeroDebt = (): Debt => ({ capital: 0, interest: 0, interestFuture: 0, late: 0, lateEstimated: 0, expenses: 0, other: 0, vat: 0, capitalDue: 0, capitalOverdue: 0, interestOverdue: 0, overdueTotal: 0, total: 0 });
 
 /** Días de gracia antes de considerar moratorio (consulta DetalleSaldosX: Vencimiento + 10, igual en APSARA y ASHIR). */
 export const LATE_GRACE_DAYS = 10;
@@ -219,24 +221,31 @@ export const accessAforo = (guaranteeValue: number, pagoLiquid: number): number 
 export function creditDebt(summary: CreditSummary): Debt {
   const d = zeroDebt();
   if (summary.credit.closedStatus) return d;
+  const grace = OVERDUE_GRACE_DAYS[summary.credit.companyId] ?? 0;
   for (const r of summary.rows) {
     if (isCancelledExpense(r)) continue;
     const bal = balanceOf(r);
+    // Exigible: vence hoy o antes. Vencido: pasó la tolerancia de la empresa. Futuro: vence después de hoy.
     const exigible = r.dueDate <= CUTOFF;
+    const vencido = diffDays(CUTOFF, r.dueDate) > grace;
+    const late = lateFeeDue(r, summary.credit).cents;
+    const vat = r.kind !== "capital" && (exigible || isExpenseKind(r.kind)) ? vatOf(r) : 0;
     if (r.kind === "capital") {
       d.capital += bal;
-      if (exigible) d.capitalOverdue += bal;
+      if (exigible) d.capitalDue += bal;
+      if (vencido) d.capitalOverdue += bal;
     } else if (r.kind === "interes") {
       if (exigible) d.interest += bal;
-      if (r.dueDate < CUTOFF) d.interestOverdue += bal;
       else d.interestFuture += bal;
+      if (vencido) d.interestOverdue += bal;
     } else if (isExpenseKind(r.kind)) d.expenses += bal;
     else if (exigible) d.other += bal;
-    d.late += lateFeeDue(r, summary.credit).cents;
-    if (r.kind !== "capital" && (exigible || isExpenseKind(r.kind))) d.vat += vatOf(r);
+    d.late += late;
+    d.vat += vat;
+    if (vencido) d.overdueTotal += (r.kind === "capital" || r.kind === "interes" ? bal : isExpenseKind(r.kind) || exigible ? bal : 0) + vat;
+    d.overdueTotal += late;
   }
   d.total = d.capital + d.interest + d.late + d.expenses + d.other + d.vat;
-  d.overdueTotal = d.capitalOverdue + d.interest + d.late + d.expenses + d.other + d.vat;
   return d;
 }
 

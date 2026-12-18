@@ -67,15 +67,27 @@ test("3 · inversión bimestral (12 meses): 6 pagos bimestrales de $18,750, tasa
   assert.ok(pays.every((p) => p.amount === PESOS(18_750) && p.rows.length === 2));
 });
 
-test("4 · causa raíz: fecha de inicio corregida antes de la aportación ya no deja 1 fila en $0 «Liquidada»", () => {
-  // Aportación registrada el 15/ene; la fecha de apertura se corrigió al 1/ene.
+test("4 · causa raíz: aportación con fecha posterior a la apertura ya no corta el calendario ni lo marca «Liquidado»", () => {
+  // Dinero recibido realmente el 16/ene (contrato 1/ene): se respeta la fecha real y el primer mes se prorratea.
   const inv = investment({ startDate: "2025-01-01" });
-  const movs = [mov("m0", "Aportación", "2025-01-15", inv.principalCents)];
+  const movs = [mov("m0", "Aportación", "2025-01-16", inv.principalCents)];
   const rows = investmentSchedule(inv, movs, "2025-01-01");
   assert.equal(rows.length, 6);
-  assert.equal(rows[0].capital, PESOS(750_000));
-  assert.equal(rows[0].amount, PESOS(9_375));
+  assert.equal(rows[0].amount, PESOS(4_687.5)); // 15 días con $0 + 15 días con $750,000
   assert.notEqual(rows[0].status, "Liquidado");
+  assert.ok(rows.slice(1).every((r) => r.amount === PESOS(9_375)));
+});
+
+test("4b · corregir la apertura (captura) mueve la aportación registrada con la misma fecha; calendario completo", () => {
+  const inv = investment({ startDate: "2025-01-15" });
+  const h = harness(state([inv], [mov("m0", "Aportación", "2025-01-15", inv.principalCents)]));
+  assert.ok(h.a.updateInvestmentTerms("in1", { startDate: "2025-01-01" }, "Fecha de apertura mal capturada").ok);
+  const s = h.get();
+  assert.equal(s.investmentMovements[0].paidAt, "2025-01-01");
+  const rows = investmentSchedule(s.investments[0], s.investmentMovements, "2025-01-01");
+  assert.equal(rows.length, 6);
+  assert.ok(rows.every((r) => r.amount === PESOS(9_375) && r.capital === PESOS(750_000)));
+  assert.equal(summarizeInvestment({ ...s.investments[0], startDate: "2099-01-01", dueDate: "2099-07-01" }, s.investmentMovements.map((m) => ({ ...m, paidAt: "2099-01-01" }))).nextYield?.date, "2099-02-01");
 });
 
 test("5 · un rendimiento en $0 sin pagos no se marca «Liquidado»", () => {
@@ -247,4 +259,91 @@ test("19 · pagos fijos (caso ASHIR): 1.ª mensualidad $12,845.25 = capital $4,7
   assert.equal(d.capitalOverdue, d.capital);
   assert.equal(d.total, d.capital + d.interest + d.late + d.expenses + d.other + d.vat);
   assert.equal(d.overdueTotal, d.capitalOverdue + d.interest + d.late + d.expenses + d.other + d.vat);
+});
+
+/* ------------------------------ Vuelta 2: verificaciones ------------------------------ */
+
+test("20 · prorrateo: el desglose concilia con el total incluso con redondeo (tramos de 7/11/12 días)", () => {
+  const inv = investment({ principalCents: PESOS(333_333.33), startDate: "2025-03-01", rate: { value: 1.3333, period: "mensual" } });
+  const movs = [mov("m0", "Aportación", "2025-03-01", PESOS(333_333.33)), mov("m1", "Aportación", "2025-03-08", PESOS(111_111.11)), mov("m2", "Retiro de capital", "2025-03-19", PESOS(77_777.77))];
+  const r = investmentSchedule(inv, movs, FAR)[0];
+  assert.deepEqual(r.tramos?.map((t) => t.days), [7, 11, 12]);
+  assert.equal(r.tramos!.reduce((x, t) => x + t.cents, 0), r.amount);
+});
+
+test("21 · capital y tasa el mismo día + mes de febrero (28 días): tramos coherentes y suman 30 días", () => {
+  const inv = investment({ principalCents: PESOS(500_000), startDate: "2025-02-01", conditions: [{ id: "c1", effectiveDate: "2025-02-15", previous: { rate: R125 }, next: { rate: { value: 1.5, period: "mensual" } }, reason: "x", at: "2025-02-15" }] as never });
+  const movs = [mov("m0", "Aportación", "2025-02-01", PESOS(500_000)), mov("m1", "Aportación", "2025-02-15", PESOS(100_000))];
+  const r = investmentSchedule(inv, movs, FAR)[0];
+  assert.deepEqual(r.tramos?.map((t) => [t.days, t.capitalCents, t.ratePct]), [[14, PESOS(500_000), 1.25], [16, PESOS(600_000), 1.5]]);
+  // 500,000 × 1.25% × 14/30 + 600,000 × 1.5% × 16/30 = 2,916.67 + 4,800 = 7,716.67
+  assert.equal(r.amount, PESOS(7_716.67));
+  assert.equal(r.tramos!.reduce((x, t) => x + t.cents, 0), r.amount);
+});
+
+test("22 · editar frecuencia/plazo con pagos conserva la relación pago ↔ partida (sin duplicar pagos)", () => {
+  const inv = investment({ startDate: "2025-01-01", term: 6 });
+  const h = harness(state([inv], [mov("m0", "Aportación", inv.startDate, inv.principalCents)]));
+  assert.ok(h.a.registerInvestmentMovement({ investmentId: "in1", type: "Rendimiento", paidAt: "2025-03-01", amountCents: PESOS(18_750), method: "transferencia", accountId: "ac1", notes: "", applications: [{ n: 1, cents: PESOS(9_375) }, { n: 2, cents: PESOS(9_375) }] }).ok);
+  assert.ok(h.a.updateInvestmentTerms("in1", { frequency: "Bimestral", term: 12 }, "Frecuencia y plazo mal capturados").ok);
+  const s = h.get();
+  const rows = investmentSchedule(s.investments[0], s.investmentMovements, FAR);
+  assert.equal(rows.length, 12);
+  assert.equal(rows.filter((r) => r.status === "Liquidado").length, 2);
+  assert.equal(rows.reduce((x, r) => x + r.paidCents, 0), PESOS(18_750));
+});
+
+test("23 · aportación por caja sin corte cerrado: la corrección concilia el movimiento de caja; con corte cerrado se rechaza con alternativa", () => {
+  const inv = investment({ principalCents: PESOS(700_000), channel: "efectivo" });
+  const base = state([inv], [mov("m0", "Aportación", inv.startDate, PESOS(700_000), { method: "efectivo" })]);
+  const cashMv = { id: "cm1", companyId: "ashir", date: inv.startDate, amountCents: PESOS(700_000), sourceId: "m0", sourceType: "investmentMovement", direction: "entrada" };
+  const h = harness({ ...base, cashMovements: [cashMv] } as never);
+  assert.ok(h.a.updateInvestmentTerms("in1", { principalCents: PESOS(750_000) }, "Capital mal capturado").ok);
+  assert.equal(h.get().cashMovements[0].amountCents, PESOS(750_000));
+  const h2 = harness({ ...base, cashMovements: [cashMv], cashCuts: [{ id: "k1", companyId: "ashir", date: inv.startDate, countedCents: 0, status: "Cerrado", operator: "x", notes: "" }] } as never);
+  const r = h2.a.updateInvestmentTerms("in1", { principalCents: PESOS(750_000) }, "Capital mal capturado");
+  assert.equal(r.ok, false);
+  assert.match((r as { reason: string }).reason, /Gestión de inversión/);
+});
+
+test("24 · crédito con pagos: ampliar plazo reprograma sólo partidas pendientes, conserva las pagadas y no duplica ids", () => {
+  const c = credit({ term: 6 });
+  const rows = sched(c).map((r) => (r.n <= 2 && r.kind === "interes" ? { ...r, paidCents: r.originalCents } : r));
+  const p = planCreditTermsChange(c, rows, [], { term: 12 }, { kind: "modificacion", effectiveDate: "2025-03-01", at: "x", reason: "Ampliación" });
+  assert.equal(p.error, undefined);
+  const mine = p.installments.filter((r) => r.creditId === "cr1");
+  assert.equal(new Set(mine.map((r) => r.id)).size, mine.length);
+  assert.equal(mine.filter((r) => r.kind === "interes").length, 12);
+  assert.equal(mine.filter((r) => r.paidCents > 0).length, 2);
+  assert.equal(mine.filter((r) => r.kind === "capital").reduce((x, r) => x + r.originalCents, 0), PESOS(100_000));
+  assert.equal(p.credit.dueDate, "2026-01-01");
+});
+
+test("25 · adeudo: hoy es exigible pero no vencido; vencido según tolerancia de la empresa (APSARA 10 días, ASHIR 0)", async () => {
+  const { CUTOFF } = await import("../src/domain/format");
+  const { addDays } = await import("../src/domain/format");
+  const mk = (id: string, kind: Installment["kind"], due: string, cents: number) => ({ id, companyId: "ashir", creditId: "cr1", n: 1, concept: id, kind, dueDate: due, originalCents: cents, paidCents: 0, lateFeeCents: 0, lateFeePaidCents: 0, vatCents: 0, vatPaidCents: 0 }) as Installment;
+  const rows = [mk("hoy", "interes", CUTOFF, PESOS(100)), mk("hace5", "interes", addDays(CUTOFF, -5), PESOS(200)), mk("fut", "interes", addDays(CUTOFF, 20), PESOS(400))];
+  const as = creditDebt(summarizeCredit(credit({ companyId: "ashir" } as never), rows));
+  assert.equal(as.interest, PESOS(300));
+  assert.equal(as.interestFuture, PESOS(400));
+  assert.equal(as.interestOverdue, PESOS(200)); // ASHIR: vencido desde el día siguiente; hoy no
+  const ap = creditDebt(summarizeCredit(credit({ companyId: "apsara" } as never), rows.map((r) => ({ ...r, companyId: "apsara" }))));
+  assert.equal(ap.interestOverdue, 0); // APSARA: tolerancia de 10 días
+  assert.equal(ap.interest + ap.interestFuture, PESOS(700)); // cada partida se cuenta una sola vez
+});
+
+test("26 · moratorio Access (caso ASHIR de la reunión): 9% una vez tras 10 días = $1,619.89 + $1,473.64 = $3,093.53", async () => {
+  const { lateFeeDue } = await import("../src/domain/finance");
+  const mk = (cents: number) => ({ id: "x", companyId: "ashir", creditId: "cr1", n: 1, concept: "INT", kind: "interes", dueDate: "2025-01-01", originalCents: cents, paidCents: 0, lateFeeCents: 0, lateFeePaidCents: 0 }) as Installment;
+  const c = { lateRate: { value: 9, period: "mensual" } } as Credit;
+  const a = lateFeeDue(mk(PESOS(17_998.75)), c, "2025-01-12").cents;
+  const b = lateFeeDue(mk(PESOS(16_373.75)), c, "2025-01-12").cents;
+  assert.deepEqual([a, b, a + b], [PESOS(1_619.89), PESOS(1_473.64), PESOS(3_093.53)]);
+  assert.equal(lateFeeDue(mk(PESOS(17_998.75)), c, "2025-01-11").cents, 0); // día 10: aún en tolerancia
+});
+
+test("27 · interés sobre capital vigente con incrementos (caso reunión): $359,975 × 5% = $17,998.75", () => {
+  const c = credit({ principalCents: PESOS(359_975) });
+  assert.ok(sched(c).filter((r) => r.kind === "interes").every((r) => r.originalCents === PESOS(17_998.75)));
 });
